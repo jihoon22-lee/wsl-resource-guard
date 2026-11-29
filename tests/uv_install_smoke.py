@@ -36,21 +36,21 @@ def main():
             new = prepare_venv(root, source, web, root / '.venvs/second')
         assert not (root / 'must-not-exist.log').exists()
         for environment in (old, new):
-            assert (environment / 'bin/gunicorn').read_text().splitlines()[0] == f'#!{environment}/bin/python'
+            assert (environment / 'bin/uvicorn').read_text().splitlines()[0] == f'#!{environment}/bin/python'
             packages = json.loads(subprocess.check_output([str(environment/'bin/python'), '-c',
                 'import importlib.metadata as m,json; print(json.dumps({d.metadata["Name"].lower():d.version for d in m.distributions()}))'], text=True))
-            assert packages['flask'] == versions['flask']
-            assert packages['gunicorn'] == versions['gunicorn']
+            assert packages['starlette'] == versions['starlette']
+            assert packages['uvicorn'] == versions['uvicorn']
             assert 'playwright' not in packages and 'pip-audit' not in packages
             assert all(versions[name] == version for name, version in packages.items()), packages
         original = (source/'uv.lock').read_text()
-        flask = re.search(r'(?ms)^\[\[package\]\]\nname = "flask"\n.*?(?=^\[\[package\]\]|\Z)', original)
-        assert flask is not None
-        corrupted = original[:flask.start()] + re.sub(r'sha256:[a-f0-9]{64}', 'sha256:'+'0'*64, flask.group()) + original[flask.end():]
+        pkg = re.search(r'(?ms)^\[\[package\]\]\nname = "starlette"\n.*?(?=^\[\[package\]\]|\Z)', original)
+        assert pkg is not None
+        corrupted = original[:pkg.start()] + re.sub(r'sha256:[a-f0-9]{64}', 'sha256:'+'0'*64, pkg.group()) + original[pkg.end():]
         cases = {
             'bad-hash': ((source/'pyproject.toml').read_text(), corrupted, 'Hash mismatch'),
-            'stale-lock': ((source/'pyproject.toml').read_text().replace('Flask>=3.1,<4', 'Flask>=3.1,<3.2'), original, 'lockfile'),
-            'missing-wheel': ((source/'pyproject.toml').read_text(), original[:flask.start()] + re.sub(r'(?s)wheels = \[.*?\]\n', '', flask.group()) + original[flask.end():], 'no-build'),
+            'stale-lock': ((source/'pyproject.toml').read_text().replace('starlette>=1.3.1,<2', 'starlette>=1.3.1,<1.4'), original, 'lockfile'),
+            'missing-wheel': ((source/'pyproject.toml').read_text(), original[:pkg.start()] + re.sub(r'(?s)wheels = \[.*?\]\n', '', pkg.group()) + original[pkg.end():], 'no-build'),
         }
         for name, (manifest, lock, expected) in cases.items():
             project = root/name
@@ -73,7 +73,7 @@ def main():
         else:
             raise AssertionError('web UID access check did not reject a root-only environment')
         for environment in (old, new):
-            subprocess.run([str(environment / 'bin/gunicorn'), '--version'], check=True)
+            subprocess.run([str(environment / 'bin/uvicorn'), '--version'], check=True)
         assert not list((root / '.venvs').glob('.uv-*'))
         print('uv root install: fresh, update, web UID, fixed shebang, corrupt/stale/no-wheel locks, prior runtimes preserved')
 

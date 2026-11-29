@@ -1,338 +1,769 @@
-"""Private Tailscale dashboard; service execution is delegated over a Unix socket."""
+"""Private Tailscale ASGI dashboard (Starlette); service execution is delegated over a Unix socket."""
 from __future__ import annotations
 
+import asyncio
+import base64
+from datetime import datetime, timezone
+import hashlib
 import hmac
+import html
+import inspect
 import json
+import mimetypes
 from pathlib import Path
 import secrets
-import socket
-import threading
 import time
 from urllib.parse import urlsplit
 
-from flask import (Flask, Response, abort, jsonify, render_template, request, session,
-                   stream_with_context)
-from werkzeug.exceptions import HTTPException
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
 
-from .services import ERROR_STATUSES, ServiceError, ServiceUnavailable, request_control
+from .services import (
+    ERROR_STATUSES,
+    ServiceError,
+    ServiceUnavailable,
+    async_request_control,
+)
 
 # Strict policy: no inline styles or scripts; markup must not emit style=
 # attributes. JS el.style.* property assignment is not governed by CSP.
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
-       "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
-       "base-uri 'none'; form-action 'self'")
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'self'"
+)
+
+WEB_DIR = Path(__file__).resolve().parent / 'web'
+DIST_DIR = WEB_DIR / 'dist'
+
+SESSION_COOKIE_NAME = 'wrg_session'
+SESSION_LIFETIME_SECONDS = 3600
+MAX_CONTENT_LENGTH = 16384
+STREAM_POLL_SECONDS = 3.0
+LOG_STREAM_POLL_SECONDS = 2.0
 
 
-# gunicorn runs 4 threads; each live stream holds one, so at most two
-# streams run at once and the rest of the clients fall back to polling.
-STREAM_SLOTS = 2
-STREAM_SECONDS = 50
-STREAM_POLL_SECONDS = 3
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
 
 
-def create_app(config: dict | None = None, control=request_control,
-               sleep=time.sleep, stream_seconds: float = STREAM_SECONDS) -> Flask:
+def _b64url_decode(text: str) -> bytes:
+    padding = '=' * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def _sign_session(secret_key: bytes, payload: dict) -> str:
+    body = _b64url_encode(json.dumps(payload, separators=(',', ':')).encode('utf-8'))
+    sig = _b64url_encode(hmac.new(secret_key, body.encode('ascii'), hashlib.sha256).digest())
+    return f'{body}.{sig}'
+
+
+def _load_session(secret_key: bytes, cookie: str | None) -> dict:
+    if not cookie or '.' not in cookie or len(cookie) > 2048:
+        return {}
+    body, sig = cookie.split('.', 1)
+    expected = _b64url_encode(hmac.new(secret_key, body.encode('ascii'), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected):
+        return {}
+    try:
+        data = json.loads(_b64url_decode(body).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    exp = data.get('exp')
+    if type(exp) not in (int, float) or exp <= time.time():
+        return {}
+    return data
+
+
+def _is_unix_transport(scope: dict) -> bool:
+    """True only when arriving over our dedicated Unix Domain Socket listener."""
+    if scope.get('wrg.transport') == 'unix':
+        return True
+    server = scope.get('server')
+    client = scope.get('client')
+    if (isinstance(server, (tuple, list)) and len(server) == 2
+            and isinstance(server[0], str) and server[0].startswith('/') and server[1] is None
+            and (client is None or (isinstance(client, (tuple, list)) and len(client) >= 1 and not client[0]))):
+        return True
+    return False
+
+
+def _security_headers(response: Response) -> Response:
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Content-Security-Policy'] = CSP
+    return response
+
+
+def _render_access_html(message: str, origin: str) -> str:
+    template_path = WEB_DIR / 'access.html'
+    try:
+        template = template_path.read_text(encoding='utf-8')
+    except OSError:
+        template = '<!doctype html><html lang="ko"><body><h1>본인 PC 관리 화면</h1><p>{{ message }}</p></body></html>'
+    return (
+        template
+        .replace('{{ message }}', html.escape(str(message)))
+        .replace('{{ origin }}', html.escape(str(origin), quote=True))
+    )
+
+
+def _resolve_asset(rel_path: str) -> Path | None:
+    if not rel_path or rel_path.startswith('/') or '..' in Path(rel_path).parts:
+        return None
+    if rel_path.endswith('.html'):
+        return None
+    candidates = [
+        (DIST_DIR / 'assets', DIST_DIR / 'assets' / rel_path),
+        (DIST_DIR, DIST_DIR / rel_path),
+        (WEB_DIR, WEB_DIR / rel_path),
+    ]
+    for base, target in candidates:
+        try:
+            resolved_base = base.resolve()
+            resolved_target = target.resolve()
+        except OSError:
+            continue
+        if resolved_target.is_relative_to(resolved_base) and resolved_target.is_file():
+            return resolved_target
+    return None
+
+
+def create_health_app() -> Starlette:
+    """Dedicated minimal loopback-only app for /healthz; all other paths are 403."""
+    async def healthz(request: Request) -> Response:
+        client = request.client.host if request.client else ''
+        if client not in ('127.0.0.1', '::1'):
+            return _security_headers(JSONResponse({'error': 'Forbidden'}, status_code=403))
+        return _security_headers(JSONResponse({'ok': True}))
+
+    async def deny(request: Request) -> Response:
+        return _security_headers(JSONResponse({'error': 'Direct TCP access is not allowed.'}, status_code=403))
+
+    return Starlette(routes=[
+        Route('/healthz', healthz, methods=['GET', 'HEAD']),
+        Route('/{path:path}', deny, methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']),
+    ])
+
+
+def create_app(
+    config: dict | None = None,
+    control=None,
+    sleep=None,
+    stream_seconds: float | None = None,
+) -> Starlette:
     settings = config if config is not None else json.loads(Path('/etc/wsl-resource-guard/web.json').read_text())
     origin = settings['origin'].rstrip('/')
     allowed_host = urlsplit(origin).netloc.lower()
-    app = Flask(__name__, template_folder='web', static_folder='web', static_url_path='/assets')
-    app.config.update(SECRET_KEY=settings['secret_key'], MAX_CONTENT_LENGTH=16384,
-                      SESSION_COOKIE_NAME='wrg_session', SESSION_COOKIE_HTTPONLY=True,
-                      SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Strict',
-                      PERMANENT_SESSION_LIFETIME=3600)
+    secret_key = str(settings['secret_key']).encode('utf-8')
     allowed_logins = set(settings['allowed_logins'])
-    stream_slots = threading.BoundedSemaphore(STREAM_SLOTS)
+    control_fn = async_request_control if control is None else control
+    control_is_async = inspect.iscoroutinefunction(control_fn)
 
-    @app.before_request
-    def authorize():
-        if request.path == '/healthz' and request.remote_addr in ('127.0.0.1', '::1'):
-            return None
-        # Only the permission-protected Unix listener is trusted to carry Serve
-        # identity headers. A local TCP client cannot impersonate the owner.
-        incoming_socket = request.environ.get('gunicorn.socket')
-        # Serve's Unix-socket proxy rewrites Host to localhost. Mutating requests
-        # still require the exact public Origin and a session CSRF token.
-        if getattr(incoming_socket, 'family', None) != socket.AF_UNIX or request.host.lower() not in (allowed_host, 'localhost'):
-            abort(403, description=f'Tailscale에 연결한 뒤 {origin} 주소로 접속하세요.')
-        login = request.headers.get('Tailscale-User-Login', '')
-        if login not in allowed_logins:
-            abort(403, description='본인 Tailscale 계정으로 연결한 기기에서만 사용할 수 있습니다.')
-        if session.get('login') != login:
-            session.clear()
-            session['login'] = login
-            session['csrf'] = secrets.token_urlsafe(32)
-            session.permanent = True
-        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-            token = request.headers.get('X-CSRF-Token', '')
-            if (request.headers.get('Origin') != origin or not request.is_json
-                    or not hmac.compare_digest(token, session.get('csrf', ''))):
-                abort(403, description='요청을 확인할 수 없습니다. 화면을 새로고침한 뒤 다시 시도하세요.')
+    async def call_control(payload: dict):
+        if control_is_async:
+            return await control_fn(payload)
+        return control_fn(payload)
 
-    @app.after_request
-    def response_headers(response):
-        response.headers['Cache-Control'] = 'no-store'
-        response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['X-Frame-Options'] = 'DENY'
-        response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = CSP
-        return response
+    async def do_sleep(seconds: float) -> None:
+        if sleep is None:
+            await asyncio.sleep(seconds)
+            return
+        res = sleep(seconds)
+        if inspect.isawaitable(res):
+            await res
 
-    @app.errorhandler(HTTPException)
-    def http_error(error):
-        if request.path.startswith('/api/'):
-            return jsonify(error=error.description), error.code
-        return render_template('access.html', message=error.description, origin=origin), error.code
-
-    @app.errorhandler(ServiceUnavailable)
-    def control_unavailable(error):
-        return jsonify(error=str(error)), 503
-
-    @app.errorhandler(ServiceError)
-    def control_error(error):
-        return jsonify(error=str(error), code=error.code), ERROR_STATUSES.get(error.code, 400)
-
-    @app.get('/healthz')
-    def health():
-        return jsonify(ok=True)
-
-    @app.get('/')
-    def index():
-        return render_template('index.html')
-
-    @app.get('/sw.js')
-    def service_worker():
-        # Served from the root so its scope covers the whole dashboard.
-        response = app.send_static_file('sw.js')
-        response.headers['Content-Type'] = 'text/javascript; charset=utf-8'
-        return response
-
-    @app.get('/api/bootstrap')
-    def bootstrap():
-        return jsonify(csrf=session['csrf'], login=session['login'], origin=origin, refresh_seconds=30)
-
-    @app.get('/api/services')
-    def service_list():
-        return jsonify(control({'op': 'list'}))
-
-    @app.get('/api/discover')
-    def discover():
-        return jsonify(control({'op': 'discover'}))
-
-    @app.get('/api/monitor')
-    def monitor():
-        return jsonify(control({'op': 'monitor', 'force': request.args.get('force') == '1'}))
-
-    @app.get('/api/history')
-    def history():
-        return jsonify(control({'op': 'history',
-                                'range': request.args.get('range', '3h')}))
-
-    @app.get('/api/attribution')
-    def attribution():
-        return jsonify(control({'op': 'attribution', 'range': request.args.get('range', '3h')}))
-
-    @app.get('/api/session-history')
-    def session_history():
-        return jsonify(control({'op': 'session-history'}))
-
-    @app.get('/api/alerts')
-    def alerts():
-        return jsonify(control({'op': 'alerts'}))
-
-    @app.get('/api/incidents')
-    def incidents():
-        return jsonify(control({'op': 'incidents', 'id': request.args.get('id')}))
-
-    @app.get('/api/targets/<identifier>')
-    def target_detail(identifier):
-        return jsonify(control({'op': 'target-detail', 'id': identifier}))
-
-    @app.post('/api/incidents/<identifier>/decision')
-    def incident_decision(identifier):
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict):
-            abort(400)
-        return jsonify(control({'op': 'incident-decision', 'id': identifier, 'choice': body.get('choice'),
-                                'minutes': body.get('minutes'), 'actor': session['login']}))
-
-    @app.post('/api/actions/preview')
-    def action_preview():
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict):
-            abort(400)
-        return jsonify(control({'op': 'action-preview', 'id': body.get('target_id'), 'actor': session['login']}))
-
-    @app.post('/api/actions/<identifier>/execute')
-    def action_execute(identifier):
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get('confirmed') is not True:
-            abort(400, description='영향 범위를 확인하세요.')
-        return jsonify(control({'op': 'action-execute', 'id': identifier, 'actor': session['login']}))
-
-    @app.get('/api/actions/<identifier>')
-    def action_status(identifier):
-        return jsonify(control({'op': 'action-status', 'id': identifier, 'actor': session['login']}))
-
-    @app.get('/api/settings')
-    def settings():
-        return jsonify(control({'op': 'settings'}))
-
-    @app.get('/api/settings/request')
-    def config_request():
-        return jsonify(control({'op': 'config-request', 'id': request.args.get('id')}))
-
-    @app.get('/api/disks')
-    def disks():
-        return jsonify(control({'op': 'disks', 'force': request.args.get('force') == '1'}))
-
-    @app.get('/api/docker-df')
-    def docker_df():
-        return jsonify(control({'op': 'docker-df'}))
-
-    @app.get('/api/service-memory')
-    def service_memory():
-        return jsonify(control({'op': 'service-memory'}))
-
-    @app.get('/api/audit')
-    def audit():
-        return jsonify(control({'op': 'audit'}))
-
-    @app.get('/api/summary')
-    def summary():
-        return jsonify(control({'op': 'summary'}))
-
-    @app.get('/api/stream')
-    def stream():
-        """Server-sent summary updates; the client reconnects after each window."""
-        if not stream_slots.acquire(blocking=False):
-            # 204 tells EventSource to stop without retrying or logging an
-            # error; that tab simply keeps its regular polling.
-            return Response(status=204)
-        released = []
-
-        def release():
-            # HEAD and early disconnects close the response without ever
-            # starting the generator, so its finally alone would leak a slot.
-            if not released:
-                released.append(True)
-                stream_slots.release()
-
-        def events():
+    async def read_json_body(request: Request) -> object:
+        raw_len = request.headers.get('content-length')
+        if raw_len is not None:
             try:
-                yield 'retry: 3000\n\n'
-                last, started = None, time.monotonic()
-                quiet_since = started
-                while time.monotonic() - started < stream_seconds:
-                    try:
-                        payload = json.dumps(control({'op': 'summary'}), ensure_ascii=False,
-                                             sort_keys=True)
-                    except Exception as exc:  # The stream reports, then retries.
-                        payload = json.dumps({'error': str(exc)}, ensure_ascii=False)
-                    if payload != last:
-                        last, quiet_since = payload, time.monotonic()
-                        yield f'event: summary\ndata: {payload}\n\n'
-                    elif time.monotonic() - quiet_since > 15:
-                        quiet_since = time.monotonic()
-                        yield ': keep-alive\n\n'
-                    sleep(STREAM_POLL_SECONDS)
-            finally:
-                release()
-
-        response = Response(stream_with_context(events()), mimetype='text/event-stream',
-                            headers={'X-Accel-Buffering': 'no'})
-        response.call_on_close(release)
-        return response
-
-    @app.post('/api/alerts/snooze')
-    def snooze():
-        body = request.get_json()
-        if not isinstance(body, dict) or isinstance(body.get('minutes'), bool) \
-                or not isinstance(body.get('minutes'), int):
-            abort(400, description='일시 정지 시간을 선택하세요.')
-        return jsonify(control({'op': 'snooze', 'minutes': body['minutes'],
-                                'actor': session['login']}))
-
-    @app.get('/api/push/key')
-    def push_key():
-        return jsonify(control({'op': 'push-key'}))
-
-    @app.post('/api/push/subscribe')
-    def push_subscribe():
-        body = request.get_json()
-        if not isinstance(body, dict) or not isinstance(body.get('subscription'), dict):
-            abort(400, description='푸시 구독 정보가 필요합니다.')
-        return jsonify(control({'op': 'push-subscribe', 'subscription': body['subscription'],
-                                'label': str(body.get('label', ''))[:80], 'actor': session['login']}))
-
-    @app.post('/api/push/status')
-    def push_status():
-        body = request.get_json()
-        if not isinstance(body, dict) or not isinstance(body.get('subscription'), dict):
-            abort(400, description='확인할 푸시 구독 정보가 필요합니다.')
-        return jsonify(control({'op': 'push-status', 'subscription': body['subscription']}))
-
-    @app.post('/api/push/unsubscribe')
-    def push_unsubscribe():
-        body = request.get_json()
-        if not isinstance(body, dict) or not isinstance(body.get('endpoint'), str):
-            abort(400, description='해제할 구독이 필요합니다.')
-        return jsonify(control({'op': 'push-unsubscribe', 'endpoint': body['endpoint'],
-                                'actor': session['login']}))
-
-    @app.post('/api/push/test')
-    def push_test():
-        return jsonify(control({'op': 'push-test', 'actor': session['login']}))
-
-    @app.post('/api/settings/change')
-    def settings_change():
-        body = request.get_json()
-        if not isinstance(body, dict) or not isinstance(body.get('key'), str) \
-                or isinstance(body.get('value'), bool) or not isinstance(body.get('value'), (int, float)):
-            abort(400, description='바꿀 설정과 숫자 값을 입력하세요.')
-        return jsonify(control({'op': 'config-change', 'key': body['key'], 'value': body['value'],
-                                'actor': session['login']}))
-
-    @app.post('/api/sessions/kill-stale')
-    def kill_stale():
-        body = request.get_json(silent=True) or {}
-        if not isinstance(body, dict) or body.get('confirmed') is not True or not isinstance(body.get('pids'), list):
-            abort(400, description='종료 확인이 필요합니다.')
-        return jsonify(control({'op': 'kill-stale', 'pids': body['pids'], 'confirmed': True,
-                                'actor': session['login']}))
-
-    @app.get('/api/services/<identifier>/logs')
-    def logs(identifier):
+                if int(raw_len) > MAX_CONTENT_LENGTH:
+                    raise HTTPException(status_code=413, detail='요청 크기가 제한을 초과했습니다.')
+            except ValueError:
+                raise HTTPException(status_code=400, detail='Content-Length가 올바르지 않습니다.') from None
+        chunks = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_CONTENT_LENGTH:
+                raise HTTPException(status_code=413, detail='요청 크기가 제한을 초과했습니다.')
+            chunks.append(chunk)
+        raw = b''.join(chunks)
+        if not raw:
+            return None
         try:
-            lines = int(request.args.get('lines', '200'))
+            return json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail='JSON 요청 형식이 올바르지 않습니다.') from None
+
+    def _error_response(request: Request, status_code: int, message: str, code: str = '') -> Response:
+        if request.url.path.startswith('/api/'):
+            body: dict[str, object] = {'error': message}
+            if code:
+                body['code'] = code
+            return _security_headers(JSONResponse(body, status_code=status_code))
+        return _security_headers(HTMLResponse(_render_access_html(message, origin), status_code=status_code))
+
+    # --- Route handlers ---
+
+    async def health(request: Request) -> Response:
+        return JSONResponse({'ok': True})
+
+    async def index(request: Request) -> Response:
+        target = DIST_DIR / 'index.html'
+        if not target.is_file():
+            target = WEB_DIR / 'index.html'
+        return HTMLResponse(target.read_text(encoding='utf-8'))
+
+    async def service_worker(request: Request) -> Response:
+        target = DIST_DIR / 'sw.js'
+        if not target.is_file():
+            target = WEB_DIR / 'sw.js'
+        return Response(target.read_bytes(), media_type='text/javascript; charset=utf-8')
+
+    async def static_asset(request: Request) -> Response:
+        rel_path = request.path_params['path']
+        target = _resolve_asset(rel_path)
+        if target is None:
+            raise HTTPException(status_code=404, detail='리소스를 찾을 수 없습니다.')
+        media_type, _ = mimetypes.guess_type(str(target))
+        if target.suffix == '.webmanifest':
+            media_type = 'application/manifest+json'
+        return FileResponse(target, media_type=media_type)
+
+    async def bootstrap(request: Request) -> Response:
+        sess = request.state.session
+        return JSONResponse({
+            'csrf': sess['csrf'],
+            'login': sess['login'],
+            'origin': origin,
+            'refresh_seconds': 30,
+        })
+
+    async def service_list(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'list'}))
+
+    async def discover(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'discover'}))
+
+    async def monitor(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'monitor', 'force': request.query_params.get('force') == '1'}))
+
+    async def history(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'history', 'range': request.query_params.get('range', '3h')}))
+
+    async def attribution(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'attribution', 'range': request.query_params.get('range', '3h')}))
+
+    async def session_history(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'session-history'}))
+
+    async def alerts(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'alerts'}))
+
+    async def incidents(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'incidents', 'id': request.query_params.get('id')}))
+
+    async def target_detail(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'target-detail', 'id': request.path_params['identifier']}))
+
+    async def incident_decision(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='요청 형식이 올바르지 않습니다.')
+        return JSONResponse(await call_control({
+            'op': 'incident-decision',
+            'id': request.path_params['identifier'],
+            'choice': body.get('choice'),
+            'minutes': body.get('minutes'),
+            'actor': request.state.session['login'],
+        }))
+
+    async def action_preview(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='요청 형식이 올바르지 않습니다.')
+        return JSONResponse(await call_control({
+            'op': 'action-preview',
+            'id': body.get('target_id'),
+            'actor': request.state.session['login'],
+        }))
+
+    async def action_execute(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or body.get('confirmed') is not True:
+            raise HTTPException(status_code=400, detail='영향 범위를 확인하세요.')
+        return JSONResponse(await call_control({
+            'op': 'action-execute',
+            'id': request.path_params['identifier'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def action_escalate(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or body.get('confirmed') is not True:
+            raise HTTPException(status_code=400, detail='강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
+        return JSONResponse(await call_control({
+            'op': 'action-escalate',
+            'id': request.path_params['identifier'],
+            'confirmed': True,
+            'actor': request.state.session['login'],
+        }))
+
+    async def action_status(request: Request) -> Response:
+        return JSONResponse(await call_control({
+            'op': 'action-status',
+            'id': request.path_params['identifier'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def settings_view(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'settings'}))
+
+    async def config_request(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'config-request', 'id': request.query_params.get('id')}))
+
+    async def settings_change(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get('key'), str):
+            raise HTTPException(status_code=400, detail='바꿀 설정과 값을 입력하세요.')
+        val = body.get('value')
+        if not (isinstance(val, (int, float, str, bool))):
+            raise HTTPException(status_code=400, detail='바꿀 설정과 값을 입력하세요.')
+        # Preserve strict type check for numeric rules; allow bool/str only for known extra keys.
+        from .config import WEB_EXTRA_EDITABLE_KEYS
+        if body['key'] not in WEB_EXTRA_EDITABLE_KEYS and (isinstance(val, bool) or not isinstance(val, (int, float))):
+            raise HTTPException(status_code=400, detail='바꿀 설정과 숫자 값을 입력하세요.')
+        return JSONResponse(await call_control({
+            'op': 'config-change',
+            'key': body['key'],
+            'value': val,
+            'actor': request.state.session['login'],
+        }))
+
+    async def settings_batch(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='일괄 설정 요청 형식이 올바르지 않습니다.')
+        changes = body.get('changes', {})
+        disk_thresholds = body.get('disk_thresholds')
+        if not isinstance(changes, dict):
+            raise HTTPException(status_code=400, detail='changes는 객체여야 합니다.')
+        if disk_thresholds is not None and not isinstance(disk_thresholds, dict):
+            raise HTTPException(status_code=400, detail='disk_thresholds는 객체여야 합니다.')
+        payload: dict[str, object] = {
+            'op': 'config-batch',
+            'changes': changes,
+            'actor': request.state.session['login'],
+        }
+        if disk_thresholds is not None:
+            payload['disk_thresholds'] = disk_thresholds
+        return JSONResponse(await call_control(payload))
+
+    async def disks(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'disks', 'force': request.query_params.get('force') == '1'}))
+
+    async def docker_df(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'docker-df'}))
+
+    async def service_memory(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'service-memory'}))
+
+    async def audit(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'audit'}))
+
+    async def summary(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'summary'}))
+
+    async def stream(request: Request) -> Response:
+        """Async multi-tab SSE stream for summary and optional live metrics."""
+        include_metrics = request.query_params.get('metrics') == '1'
+        if request.method == 'HEAD':
+            return Response(status_code=200, media_type='text/event-stream',
+                            headers={'X-Accel-Buffering': 'no'})
+
+        async def events():
+            yield 'retry: 3000\n\n'
+            last_summary: str | None = None
+            last_metrics: str | None = None
+            started = time.monotonic()
+            quiet_since = started
+            metrics_at = 0.0
+            while True:
+                if stream_seconds is not None and time.monotonic() - started >= stream_seconds:
+                    break
+                if await request.is_disconnected():
+                    break
+                emitted = False
+                try:
+                    data = await call_control({'op': 'summary'})
+                    payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                except Exception as exc:
+                    payload = json.dumps({'error': str(exc)}, ensure_ascii=False)
+                if payload != last_summary:
+                    last_summary = payload
+                    quiet_since = time.monotonic()
+                    emitted = True
+                    yield f'event: summary\ndata: {payload}\n\n'
+                now_mono = time.monotonic()
+                if include_metrics and (metrics_at == 0.0 or now_mono - metrics_at >= 5.0):
+                    metrics_at = now_mono
+                    try:
+                        mdata = await call_control({'op': 'monitor', 'force': False})
+                        mpayload = json.dumps(mdata, ensure_ascii=False, sort_keys=True)
+                        if mpayload != last_metrics:
+                            last_metrics = mpayload
+                            quiet_since = now_mono
+                            emitted = True
+                            yield f'event: metrics\ndata: {mpayload}\n\n'
+                    except Exception:
+                        pass
+                if not emitted and now_mono - quiet_since >= 15.0:
+                    quiet_since = now_mono
+                    yield ': keep-alive\n\n'
+                await do_sleep(STREAM_POLL_SECONDS)
+
+        return StreamingResponse(
+            events(),
+            media_type='text/event-stream',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    async def snooze(request: Request) -> Response:
+        body = await read_json_body(request)
+        if (not isinstance(body, dict) or isinstance(body.get('minutes'), bool)
+                or not isinstance(body.get('minutes'), int)):
+            raise HTTPException(status_code=400, detail='일시 정지 시간을 선택하세요.')
+        return JSONResponse(await call_control({
+            'op': 'snooze',
+            'minutes': body['minutes'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def push_key(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'push-key'}))
+
+    async def push_devices(request: Request) -> Response:
+        return JSONResponse(await call_control({'op': 'push-devices'}))
+
+    async def push_delete_device(request: Request) -> Response:
+        await read_json_body(request)
+        return JSONResponse(await call_control({
+            'op': 'push-delete',
+            'id': request.path_params['device_id'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def push_test_device(request: Request) -> Response:
+        await read_json_body(request)
+        return JSONResponse(await call_control({
+            'op': 'push-test-device',
+            'id': request.path_params['device_id'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def push_subscribe(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get('subscription'), dict):
+            raise HTTPException(status_code=400, detail='푸시 구독 정보가 필요합니다.')
+        return JSONResponse(await call_control({
+            'op': 'push-subscribe',
+            'subscription': body['subscription'],
+            'label': str(body.get('label', ''))[:80],
+            'actor': request.state.session['login'],
+        }))
+
+    async def push_status(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get('subscription'), dict):
+            raise HTTPException(status_code=400, detail='확인할 푸시 구독 정보가 필요합니다.')
+        return JSONResponse(await call_control({
+            'op': 'push-status',
+            'subscription': body['subscription'],
+        }))
+
+    async def push_unsubscribe(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict) or not isinstance(body.get('endpoint'), str):
+            raise HTTPException(status_code=400, detail='해제할 구독이 필요합니다.')
+        return JSONResponse(await call_control({
+            'op': 'push-unsubscribe',
+            'endpoint': body['endpoint'],
+            'actor': request.state.session['login'],
+        }))
+
+    async def push_test(request: Request) -> Response:
+        await read_json_body(request)
+        return JSONResponse(await call_control({
+            'op': 'push-test',
+            'actor': request.state.session['login'],
+        }))
+
+    async def logs(request: Request) -> Response:
+        try:
+            lines = int(request.query_params.get('lines', '200'))
         except ValueError:
             lines = 200
-        return jsonify(control({'op': 'logs', 'id': identifier, 'lines': lines}))
+        payload: dict[str, object] = {
+            'op': 'logs',
+            'id': request.path_params['identifier'],
+            'lines': lines,
+        }
+        container = request.query_params.get('container')
+        if container:
+            payload['container'] = container
+        since = request.query_params.get('since')
+        if since:
+            payload['since'] = since
+        return JSONResponse(await call_control(payload))
 
-    @app.post('/api/services/register')
-    def register():
-        body = request.get_json()
+    async def logs_stream(request: Request) -> Response:
+        """Real-time SSE log follower with optional container selector."""
+        identifier = request.path_params['identifier']
+        try:
+            lines = int(request.query_params.get('lines', '100'))
+        except ValueError:
+            lines = 100
+        container = request.query_params.get('container') or None
+
+        async def events():
+            yield 'retry: 3000\n\n'
+            started = time.monotonic()
+            quiet_since = started
+            req: dict[str, object] = {'op': 'logs', 'id': identifier, 'lines': lines}
+            if container:
+                req['container'] = container
+            try:
+                initial = await call_control(req)
+                cursor_ts = initial.get('fetched_at') if isinstance(initial, dict) else time.time()
+                yield f"event: init\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                return
+            last_since = datetime.fromtimestamp(float(cursor_ts or time.time()), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            last_text = ''
+            while True:
+                if stream_seconds is not None and time.monotonic() - started >= stream_seconds:
+                    break
+                if await request.is_disconnected():
+                    break
+                await do_sleep(LOG_STREAM_POLL_SECONDS)
+                if await request.is_disconnected():
+                    break
+                poll_req: dict[str, object] = {'op': 'logs', 'id': identifier, 'lines': 120, 'since': last_since}
+                if container:
+                    poll_req['container'] = container
+                try:
+                    data = await call_control(poll_req)
+                    text = data.get('text', '') if isinstance(data, dict) else ''
+                    fetched = data.get('fetched_at') if isinstance(data, dict) else time.time()
+                    if text and text != last_text:
+                        last_text = text
+                        quiet_since = time.monotonic()
+                        yield f"event: chunk\ndata: {json.dumps({'text': text, 'fetched_at': fetched}, ensure_ascii=False)}\n\n"
+                        last_since = datetime.fromtimestamp(float(fetched or time.time()), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    elif time.monotonic() - quiet_since >= 15.0:
+                        quiet_since = time.monotonic()
+                        yield ': keep-alive\n\n'
+                except Exception as exc:
+                    yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                    break
+
+        return StreamingResponse(
+            events(),
+            media_type='text/event-stream',
+            headers={'X-Accel-Buffering': 'no'},
+        )
+
+    async def register(request: Request) -> Response:
+        body = await read_json_body(request)
         if not isinstance(body, dict) or not isinstance(body.get('key'), str):
-            abort(400, description='등록 대상을 선택하세요.')
-        payload = {'op': 'register', 'key': body['key'], 'actor': session['login']}
+            raise HTTPException(status_code=400, detail='등록 대상을 선택하세요.')
+        payload: dict[str, object] = {
+            'op': 'register',
+            'key': body['key'],
+            'actor': request.state.session['login'],
+        }
         for field in ('name', 'url'):
             if field in body:
                 payload[field] = body[field]
-        return jsonify(control(payload))
+        return JSONResponse(await call_control(payload))
 
-    @app.post('/api/services/<identifier>/action')
-    def action(identifier):
-        body = request.get_json()
+    async def service_update(request: Request) -> Response:
+        body = await read_json_body(request)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='변경할 이름 또는 URL을 입력하세요.')
+        payload: dict[str, object] = {
+            'op': 'service-update',
+            'id': request.path_params['identifier'],
+            'actor': request.state.session['login'],
+        }
+        for field in ('name', 'url'):
+            if field in body:
+                payload[field] = body[field]
+        return JSONResponse(await call_control(payload))
+
+    async def action(request: Request) -> Response:
+        body = await read_json_body(request)
         if not isinstance(body, dict) or not isinstance(body.get('action'), str):
-            abort(400, description='작업을 선택하세요.')
-        return jsonify(control({'op': 'action', 'id': identifier, 'action': body['action'],
-                                'confirmed': body.get('confirmed') is True, 'actor': session['login']}))
+            raise HTTPException(status_code=400, detail='작업을 선택하세요.')
+        return JSONResponse(await call_control({
+            'op': 'action',
+            'id': request.path_params['identifier'],
+            'action': body['action'],
+            'confirmed': body.get('confirmed') is True,
+            'actor': request.state.session['login'],
+        }))
 
-    @app.post('/api/sessions/<int:pid>/kill')
-    def kill_session(pid):
-        body = request.get_json(silent=True) or {}
-        if not isinstance(body, dict) or body.get('confirmed') is not True:
-            abort(400, description='종료 확인이 필요합니다.')
-        return jsonify(control({'op': 'kill', 'pid': pid, 'confirmed': True,
-                                'actor': session['login']}))
+    routes = [
+        Route('/healthz', health, methods=['GET', 'HEAD']),
+        Route('/', index, methods=['GET', 'HEAD']),
+        Route('/sw.js', service_worker, methods=['GET', 'HEAD']),
+        Route('/assets/{path:path}', static_asset, methods=['GET', 'HEAD']),
+        Route('/api/bootstrap', bootstrap, methods=['GET']),
+        Route('/api/services', service_list, methods=['GET']),
+        Route('/api/discover', discover, methods=['GET']),
+        Route('/api/monitor', monitor, methods=['GET']),
+        Route('/api/history', history, methods=['GET']),
+        Route('/api/attribution', attribution, methods=['GET']),
+        Route('/api/session-history', session_history, methods=['GET']),
+        Route('/api/alerts', alerts, methods=['GET']),
+        Route('/api/incidents', incidents, methods=['GET']),
+        Route('/api/targets/{identifier}', target_detail, methods=['GET']),
+        Route('/api/incidents/{identifier}/decision', incident_decision, methods=['POST']),
+        Route('/api/actions/preview', action_preview, methods=['POST']),
+        Route('/api/actions/{identifier}/execute', action_execute, methods=['POST']),
+        Route('/api/actions/{identifier}/escalate', action_escalate, methods=['POST']),
+        Route('/api/actions/{identifier}', action_status, methods=['GET']),
+        Route('/api/settings', settings_view, methods=['GET']),
+        Route('/api/settings/request', config_request, methods=['GET']),
+        Route('/api/settings/change', settings_change, methods=['POST']),
+        Route('/api/settings/batch', settings_batch, methods=['POST']),
+        Route('/api/disks', disks, methods=['GET']),
+        Route('/api/docker-df', docker_df, methods=['GET']),
+        Route('/api/service-memory', service_memory, methods=['GET']),
+        Route('/api/audit', audit, methods=['GET']),
+        Route('/api/summary', summary, methods=['GET']),
+        Route('/api/stream', stream, methods=['GET', 'HEAD']),
+        Route('/api/alerts/snooze', snooze, methods=['POST']),
+        Route('/api/push/key', push_key, methods=['GET']),
+        Route('/api/push/devices', push_devices, methods=['GET']),
+        Route('/api/push/devices/{device_id}/delete', push_delete_device, methods=['POST']),
+        Route('/api/push/devices/{device_id}/test', push_test_device, methods=['POST']),
+        Route('/api/push/subscribe', push_subscribe, methods=['POST']),
+        Route('/api/push/status', push_status, methods=['POST']),
+        Route('/api/push/unsubscribe', push_unsubscribe, methods=['POST']),
+        Route('/api/push/test', push_test, methods=['POST']),
+        Route('/api/services/{identifier}/logs', logs, methods=['GET']),
+        Route('/api/services/{identifier}/logs/stream', logs_stream, methods=['GET']),
+        Route('/api/services/register', register, methods=['POST']),
+        Route('/api/services/{identifier}/update', service_update, methods=['POST']),
+        Route('/api/services/{identifier}/action', action, methods=['POST']),
+    ]
+
+    async def handle_http_exc(request: Request, exc: HTTPException) -> Response:
+        return _error_response(request, exc.status_code, str(exc.detail or '요청을 처리할 수 없습니다.'))
+
+    async def handle_service_unavailable(request: Request, exc: ServiceUnavailable) -> Response:
+        return _security_headers(JSONResponse({'error': str(exc)}, status_code=503))
+
+    async def handle_service_error(request: Request, exc: ServiceError) -> Response:
+        return _security_headers(JSONResponse(
+            {'error': str(exc), 'code': exc.code},
+            status_code=ERROR_STATUSES.get(exc.code, 400),
+        ))
+
+    class _AuthAndSecurityMiddleware:
+        def __init__(self, asgi_app):
+            self.asgi_app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope.get('type') != 'http':
+                await self.asgi_app(scope, receive, send)
+                return
+
+            request = Request(scope, receive)
+            path = request.url.path
+            client_host = request.client.host if request.client else ''
+            is_healthz = path == '/healthz' and (
+                client_host in ('127.0.0.1', '::1') or _is_unix_transport(scope)
+            )
+
+            set_cookie_header: bytes | None = None
+            if not is_healthz:
+                host_header = (request.headers.get('host') or '').lower()
+                if not _is_unix_transport(scope) or host_header not in (allowed_host, 'localhost'):
+                    resp = _error_response(request, 403, f'Tailscale에 연결한 뒤 {origin} 주소로 접속하세요.')
+                    await resp(scope, receive, send)
+                    return
+
+                login = request.headers.get('tailscale-user-login', '')
+                if login not in allowed_logins:
+                    resp = _error_response(request, 403, '본인 Tailscale 계정으로 연결한 기기에서만 사용할 수 있습니다.')
+                    await resp(scope, receive, send)
+                    return
+
+                sess = _load_session(secret_key, request.cookies.get(SESSION_COOKIE_NAME))
+                if sess.get('login') != login or not isinstance(sess.get('csrf'), str):
+                    sess = {
+                        'login': login,
+                        'csrf': secrets.token_urlsafe(32),
+                        'exp': int(time.time()) + SESSION_LIFETIME_SECONDS,
+                    }
+                    signed = _sign_session(secret_key, sess)
+                    set_cookie_header = (
+                        f'{SESSION_COOKIE_NAME}={signed}; Max-Age={SESSION_LIFETIME_SECONDS}; '
+                        'Path=/; HttpOnly; Secure; SameSite=Strict'
+                    ).encode('latin-1')
+                scope.setdefault('state', {})['session'] = sess
+
+                if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+                    token = request.headers.get('x-csrf-token', '')
+                    content_type = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+                    if (request.headers.get('origin') != origin
+                            or content_type != 'application/json'
+                            or not hmac.compare_digest(token, sess.get('csrf', ''))):
+                        resp = _error_response(request, 403, '요청을 확인할 수 없습니다. 화면을 새로고침한 뒤 다시 시도하세요.')
+                        await resp(scope, receive, send)
+                        return
+
+            async def send_with_headers(message):
+                if message.get('type') == 'http.response.start':
+                    raw_headers = list(message.get('headers', []))
+                    existing = {k.lower() for k, _ in raw_headers}
+                    defaults = [
+                        (b'cache-control', b'no-store'),
+                        (b'x-content-type-options', b'nosniff'),
+                        (b'x-frame-options', b'DENY'),
+                        (b'referrer-policy', b'no-referrer'),
+                        (b'content-security-policy', CSP.encode('latin-1')),
+                    ]
+                    for k, v in defaults:
+                        if k not in existing:
+                            raw_headers.append((k, v))
+                    if set_cookie_header is not None:
+                        raw_headers.append((b'set-cookie', set_cookie_header))
+                    message = {**message, 'headers': raw_headers}
+                await send(message)
+
+            await self.asgi_app(scope, receive, send_with_headers)
+
+    app = Starlette(
+        routes=routes,
+        middleware=[Middleware(_AuthAndSecurityMiddleware)],
+        exception_handlers={
+            HTTPException: handle_http_exc,
+            ServiceUnavailable: handle_service_unavailable,
+            ServiceError: handle_service_error,
+        },
+    )
 
     return app

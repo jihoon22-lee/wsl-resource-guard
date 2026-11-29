@@ -80,7 +80,7 @@ class InstallerSafetyTests(unittest.TestCase):
                 result = stage(dest, dest / 'project', web)
             self.assertEqual(result.parent, dest / '.venvs')
             install.assert_called_once_with(result, dest / 'project')
-            self.assertIn(('user', web.pw_uid, str(result / 'bin/gunicorn'), '--version'), calls)
+            self.assertIn(('user', web.pw_uid, str(result / 'bin/uvicorn'), '--version'), calls)
             self.assertFalse((dest / '.venv').exists())
 
     def test_lock_prevents_concurrent_install(self):
@@ -148,7 +148,7 @@ class ServiceRollbackTests(unittest.TestCase):
             (source / 'wsl_resource_guard/web/index.html').write_text('new web')
             (source / 'packaging').mkdir()
             for name in (*service_install.UNITS, 'opencode-web.service'):
-                (source / 'packaging' / name).write_text('ExecStart=@WEB_VENV@/bin/gunicorn\n')
+                (source / 'packaging' / name).write_text('ExecStart=@WEB_VENV@/bin/python -m wsl_resource_guard.web_server\n')
             (source / 'pyproject.toml').write_text('fixture manifest')
             (source / 'uv.lock').write_text('fixture lock')
             dest = root / 'opt'

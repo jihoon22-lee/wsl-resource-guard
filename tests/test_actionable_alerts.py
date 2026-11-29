@@ -1029,10 +1029,11 @@ class DeliveryTests(unittest.TestCase):
 
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
-        import pwd,socket
-        from types import SimpleNamespace
+        import pwd
+        from starlette.testclient import TestClient
         from wsl_resource_guard.service_control import Controller,ControlError
         from wsl_resource_guard.services import ServiceError
+        from wsl_resource_guard.web_server import _UnixTransportASGI
         from wsl_resource_guard.webapp import create_app
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.path=Path(self.temp.name);registry=self.path/'registry.json'
@@ -1044,25 +1045,27 @@ class ProtocolTests(unittest.TestCase):
             try:return self.controller.dispatch(request,uid=999,web_uid=999)
             except ControlError as exc:raise ServiceError('fixture controlled error',code=exc.code) from None
         self.app=create_app({'origin':'https://fixture.example','allowed_logins':['owner@example.com'],'secret_key':'fixture'},control=control)
-        self.client=self.app.test_client()
-        self.env={'gunicorn.socket':SimpleNamespace(family=socket.AF_UNIX)}
+        self.client=TestClient(_UnixTransportASGI(self.app),base_url='https://fixture.example')
         self.headers={'Tailscale-User-Login':'owner@example.com'}
-        self.token=self.client.get('/api/bootstrap',base_url='https://fixture.example',headers=self.headers,environ_overrides=self.env).json['csrf']
+        self.token=self.client.get('/api/bootstrap',headers=self.headers).json()['csrf']
         self.snap=fixture()
         self.patcher=patch('wsl_resource_guard.processes.build_snapshot',return_value=self.snap);self.patcher.start();self.addCleanup(self.patcher.stop)
 
     def post(self,path,body,token=True):
         headers=dict(self.headers,Origin='https://fixture.example')
         if token:headers['X-CSRF-Token']=self.token
-        return self.client.post(path,base_url='https://fixture.example',headers=headers,json=body,environ_overrides=self.env)
+        return self.client.post(path,headers=headers,json=body)
 
     def get(self,path):
-        return self.client.get(path,base_url='https://fixture.example',headers=self.headers,environ_overrides=self.env)
+        return self.client.get(path,headers=self.headers)
 
-    def test_legacy_web_kills_cannot_bypass_preview(self):
+    def test_legacy_web_kills_are_removed_and_controller_still_blocks_web_uid(self):
+        from wsl_resource_guard.service_control import ControlError
         with patch('wsl_resource_guard.processes.signal_verified_process') as send:
             for path,body in (('/api/sessions/100/kill',{'confirmed':True}),('/api/sessions/kill-stale',{'confirmed':True,'pids':[100]})):
-                self.assertEqual(self.post(path,body).status_code,409)
+                self.assertEqual(self.post(path,body).status_code,404)
+            with self.assertRaises(ControlError):
+                self.controller.dispatch({'op':'kill','pid':100,'confirmed':True},uid=999,web_uid=999)
             send.assert_not_called()
 
     def test_real_controller_preview_execute_replay_and_result_protocol(self):
@@ -1071,21 +1074,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(detail.status_code,200)
         preview=self.post('/api/actions/preview',{'target_id':identifier})
         self.assertEqual(preview.status_code,200)
-        token=preview.json['id']
+        token=preview.json()['id']
         with patch('wsl_resource_guard.processes.signal_verified_process',return_value=True) as send:
             first=self.post('/api/actions/'+token+'/execute',{'confirmed':True})
             again=self.post('/api/actions/'+token+'/execute',{'confirmed':True})
         self.assertEqual(first.status_code,200);self.assertEqual(again.status_code,200)
         self.assertEqual(send.call_count,2)
         status=self.get('/api/actions/'+token)
-        self.assertEqual(status.json['status'],'remaining')
-        self.assertNotIn('members',status.json)
-        self.assertNotIn('signature',status.json)
+        self.assertEqual(status.json()['status'],'remaining')
+        self.assertNotIn('members',status.json())
+        self.assertNotIn('signature',status.json())
 
     def test_csrf_and_confirmation_are_required_for_new_actions(self):
         identifier=process_identity(self.snap.processes[100])
         self.assertEqual(self.post('/api/actions/preview',{'target_id':identifier},token=False).status_code,403)
-        preview=self.post('/api/actions/preview',{'target_id':identifier}).json
+        preview=self.post('/api/actions/preview',{'target_id':identifier}).json()
         for body in ({},[],{'confirmed':'true'}):
             self.assertEqual(self.post('/api/actions/'+preview['id']+'/execute',body).status_code,400)
 
