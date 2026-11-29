@@ -221,7 +221,12 @@ def create_app(
         target = DIST_DIR / 'index.html'
         if not target.is_file():
             target = WEB_DIR / 'index.html'
-        return HTMLResponse(target.read_text(encoding='utf-8'))
+        if target.is_file():
+            return HTMLResponse(target.read_text(encoding='utf-8'))
+        return HTMLResponse(
+            '<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>WSL Resource Guard</title></head>'
+            '<body><main><h1>WSL Resource Guard</h1><p>프론트엔드 빌드가 없습니다. frontend/에서 pnpm build를 실행하세요.</p></main></body></html>'
+        )
 
     async def service_worker(request: Request) -> Response:
         target = DIST_DIR / 'sw.js'

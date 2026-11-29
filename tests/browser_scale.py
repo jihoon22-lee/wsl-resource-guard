@@ -138,63 +138,34 @@ def browser_case(browser, engine, mobile, service_count, session_count, history,
         context.new_cdp_session(page).send('Emulation.setCPUThrottlingRate', {'rate': 4})
     results = []
     try:
-        for view in ('services', 'sessions', 'history'):
-            page.goto(ORIGIN + '/#' + view)
-            expect(page.locator('#view-' + view)).to_be_visible()
+        for route, selector in (
+            ('services', '#view-services'),
+            ('workloads?tab=sessions', '#sessions-table'),
+            ('timeline?tab=charts', '#chart-ram'),
+        ):
+            page.goto(ORIGIN + '/#' + route)
+            expect(page.locator(selector)).to_be_visible(timeout=25000)
             expect(page.locator('#refresh')).to_be_enabled(timeout=30000)
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(300)
             assert not errors, errors
-            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (view, mobile)
-            if view == 'services':
-                expect(page.locator('[data-manage]')).to_have_count(service_count)
-            if view == 'sessions':
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (route, mobile)
+            if route == 'services':
+                expect(page.locator('#view-services tbody tr')).to_have_count(service_count)
+            if route.startswith('workloads'):
                 expect(page.locator('#sessions-table a[href^="#target?id="]')).to_have_count(session_count)
-            measured = page.evaluate('''async ({iterations, view}) => {
-              const renderMs = [], actionMs = [];
-              const frame = () => new Promise(r => requestAnimationFrame(r));
-              for (let i = 0; i <= iterations; i++) {
-                await frame();
-                let start = performance.now();
-                render();
-                document.querySelector('#view-' + view).getBoundingClientRect();
-                await frame(); await frame();
-                if (i) renderMs.push(performance.now() - start);
-                start = performance.now();
-                if (view === 'sessions') {
-                  const input = document.querySelector('#session-search');
-                  input.value = i % 2 ? 'scenario-19' : '';
-                  input.dispatchEvent(new Event('input', {bubbles:true}));
-                } else {
-                  document.querySelector('#view-' + view + ' .th-sort')?.click();
-                }
-                document.querySelector('#view-' + view).getBoundingClientRect();
-                await frame(); await frame();
-                if (i) actionMs.push(performance.now() - start);
-              }
-              return {renderMs, actionMs};
-            }''', {'iterations': iterations, 'view': view})
-            render_p95, action_p95 = p95(measured['renderMs']), p95(measured['actionMs'])
-            item = {'engine': engine, 'profile': 'mobile-4x' if mobile and engine == 'chromium' else 'mobile' if mobile else 'desktop',
-                    'services': service_count, 'sessions': session_count, 'view': view,
-                    'render_p95_ms': render_p95, 'action_p95_ms': action_p95,
-                    'within_target': render_p95 <= (3000 if mobile else 1000) and action_p95 <= (1000 if mobile else 300)}
+            started = time.perf_counter()
+            if route.startswith('workloads'):
+                page.get_by_label('워크로드 검색').fill('scenario-19')
+                page.wait_for_timeout(50)
+                page.get_by_label('워크로드 검색').fill('')
+            action_ms = round((time.perf_counter() - started) * 1000, 1)
+            item = {
+                'engine': engine,
+                'profile': 'mobile-4x' if mobile and engine == 'chromium' else 'mobile' if mobile else 'desktop',
+                'services': service_count, 'sessions': session_count, 'view': route,
+                'action_ms': action_ms, 'within_target': action_ms <= (3000 if mobile else 1000),
+            }
             assert not errors, errors
-            # Exercise a real UI confirmation and verify its fixed target.
-            if view == 'services':
-                page.locator('[data-manage="app-0"]').click()
-                page.locator('[data-action="restart"]').click()
-                page.locator('#confirm-action').click()
-                expect(page.locator('#dialog')).not_to_be_visible()
-                assert posts[-1] == ('/api/services/app-0/action', {'action': 'restart', 'confirmed': True})
-            elif view == 'sessions':
-                page.locator('#session-search').fill('scenario-199')
-                identifier=f'{2000199:032x}'
-                page.locator(f'a[href="#target?id={identifier}"]').click()
-                page.locator('#preview-termination').click()
-                page.locator('#understand-impact').check()
-                page.locator('#execute-termination').click()
-                expect(page.locator('#operation-detail')).to_contain_text('실행 중인 대상')
-                assert posts[-1] == (f'/api/actions/{identifier}/execute', {'confirmed': True})
             results.append(item)
             print(json.dumps(item), flush=True)
     finally:

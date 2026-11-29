@@ -1,0 +1,525 @@
+export type Severity = 'normal' | 'warning' | 'critical' | 'unknown';
+
+export interface BootstrapData {
+  csrf: string;
+  login: string;
+  origin: string;
+  refresh_seconds: number;
+}
+
+export interface DiskRow {
+  id: string;
+  name?: string;
+  kind: 'windows' | 'wsl' | string;
+  mount?: string;
+  status: string;
+  error?: string;
+  severity?: string;
+  total_bytes?: number | null;
+  used_bytes?: number | null;
+  available_bytes?: number | null;
+  reserved_bytes?: number | null;
+  available_percent?: number | null;
+  used_percent?: number | null;
+  checked_at?: number | null;
+  observed_at?: number | null;
+  vhd?: {
+    path?: string;
+    file_bytes?: number | null;
+    host_drive?: string;
+    status?: string;
+  };
+  insight?: {
+    hours_to_critical?: number | null;
+    recent_gib_per_hour?: number | null;
+    daily_gib_delta?: number | null;
+  };
+}
+
+export interface HostSnapshot {
+  schema?: number;
+  status: string;
+  source?: string;
+  error?: string;
+  attempted_at?: number | null;
+  observed_at?: number | null;
+  failures?: number;
+  memory?: {
+    total_bytes?: number | null;
+    available_bytes?: number | null;
+    commit_used_bytes?: number | null;
+    commit_limit_bytes?: number | null;
+  };
+  vmmem?: {
+    working_set_bytes?: number | null;
+    private_bytes?: number | null;
+  };
+  processes?: Array<{
+    name: string;
+    working_set_bytes?: number | null;
+    private_bytes?: number | null;
+  }>;
+  distros?: Array<{
+    name: string;
+    state?: string;
+    version?: string;
+    default?: boolean;
+  }>;
+  gpu?: GpuSnapshot;
+}
+
+export interface GpuDevice {
+  name: string;
+  util_percent?: number | null;
+  memory_used_mib?: number | null;
+  memory_total_mib?: number | null;
+  temperature_c?: number | null;
+}
+
+export interface GpuSnapshot {
+  status?: string;
+  devices?: GpuDevice[];
+  error?: string;
+}
+
+export interface MetricsData {
+  timestamp?: number;
+  mem_total_kib?: number;
+  mem_available_kib?: number;
+  swap_total_kib?: number;
+  swap_free_kib?: number;
+  psi_some_avg10?: number | null;
+  psi_some_avg60?: number | null;
+  psi_full_avg10?: number | null;
+  psi_full_avg60?: number | null;
+  swap_in_mib_per_minute?: number | null;
+  swap_out_mib_per_minute?: number | null;
+  oom_kills?: number;
+  vmmem_bytes?: number | null;
+  vmmem_observed_at?: number | null;
+  disks?: DiskRow[];
+  host?: HostSnapshot | null;
+  gpu?: GpuSnapshot | null;
+  host_memory?: {
+    total_bytes?: number | null;
+    available_bytes?: number | null;
+    commit_used_bytes?: number | null;
+    commit_limit_bytes?: number | null;
+  };
+  gpu_summary?: {
+    util_percent?: number | null;
+    vram_used_mib?: number | null;
+    vram_total_mib?: number | null;
+    temperature_c?: number | null;
+  };
+}
+
+export interface ProjectUsage {
+  project: string;
+  provider: string;
+  root_pid: number;
+  rss_kib: number;
+  swap_kib: number;
+  cpu_percent?: number;
+  process_count: number;
+  mcp_count: number;
+  mcp_rss_kib?: number;
+}
+
+export interface TargetIdentitySummary {
+  id: string;
+  kind?: string;
+  name?: string;
+  tasks?: Array<{ thread_id: string; title?: string; title_status?: string; source?: string }>;
+}
+
+export interface SessionRow {
+  root_pid: number;
+  provider: string;
+  root_name: string;
+  project: string;
+  age_seconds: number;
+  youngest_process_age_seconds?: number;
+  rss_kib: number;
+  swap_kib: number;
+  process_count: number;
+  mcp_rss_kib: number;
+  mcp_count: number;
+  cgroup?: string;
+  cpu_percent?: number;
+  persistent?: boolean;
+  stale: boolean;
+  killable: boolean;
+  kill_block_reason?: string;
+  projects?: ProjectUsage[];
+  identity?: TargetIdentitySummary;
+}
+
+export interface McpRow {
+  root_pid: number;
+  provider: string;
+  root_name: string;
+  project: string;
+  age_seconds: number;
+  rss_kib: number;
+  swap_kib: number;
+  process_count: number;
+  killable: boolean;
+  kill_block_reason?: string;
+  identity?: TargetIdentitySummary;
+}
+
+export interface OtherProcessRow {
+  pid: number;
+  name: string;
+  rss_kib: number;
+  swap_kib: number;
+  age_seconds: number;
+}
+
+export interface ServiceLeak {
+  id: string;
+  name: string;
+  from_bytes: number;
+  to_bytes: number;
+  hours: number;
+}
+
+export interface MonitorData {
+  collected_at: number;
+  daemon_updated_at?: number | null;
+  stale_after_seconds?: number;
+  metrics: MetricsData;
+  severity: Severity;
+  thresholds: Record<string, number>;
+  reasons: string[];
+  observations: string[];
+  pending_reasons: string[];
+  top: ProjectUsage[];
+  sessions: SessionRow[];
+  mcp: McpRow[];
+  mcp_count: number;
+  mcp_process_count: number;
+  mcp_rss_kib: number;
+  stale_session_hours: number;
+  top_other: OtherProcessRow[];
+  leaks: ServiceLeak[];
+  snooze_until?: number;
+  alerts: {
+    channels: Record<string, string>;
+    channel_errors: Record<string, string>;
+    email_heartbeat_enabled: boolean;
+    last_alert?: number | null;
+    last_email_status?: number | null;
+  };
+}
+
+export interface SummaryData {
+  severity: Severity;
+  updated_at?: number | null;
+  stale_after_seconds?: number;
+  reasons: string[];
+  disk_alerts: string[];
+  disk_critical: boolean;
+  service_problems: number;
+  service_failed: boolean;
+  stale_sessions: number;
+  snooze_until: number;
+}
+
+export interface ServiceContainer {
+  name: string;
+  state: string;
+  health?: string;
+  restart_policy?: string;
+}
+
+export interface ServiceHealth {
+  ok: boolean | null;
+  status: number | null;
+  latency_ms?: number | null;
+  checked_at?: number | null;
+  error?: string;
+  stale?: boolean;
+  summary?: string;
+  detail?: string;
+}
+
+export interface ServiceRow {
+  id: string;
+  key: string;
+  name: string;
+  kind: 'systemd' | 'compose' | string;
+  target: string;
+  category: 'foundation' | 'app' | string;
+  state: string;
+  systemd_substate?: string;
+  detail: string;
+  autostart: boolean;
+  autostart_label?: string;
+  registered?: boolean;
+  memory_bytes?: number | null;
+  memory_high?: number | null;
+  memory_max?: number | null;
+  error?: string;
+  drift?: boolean;
+  notice?: string;
+  url?: string;
+  health?: ServiceHealth;
+  containers?: ServiceContainer[];
+  launcher?: string;
+  launcher_state?: string;
+  restart_count?: number | null;
+}
+
+export interface ServicesData {
+  services: ServiceRow[];
+  origin: string;
+  updated_at?: number;
+}
+
+export interface DiscoverCandidate {
+  key: string;
+  id: string;
+  kind: string;
+  target: string;
+  name: string;
+  category: string;
+  autostart: boolean;
+  launcher?: string;
+  launcher_error?: string;
+}
+
+export interface ServiceMemoryPoint {
+  timestamp: number;
+  services: Record<string, number>;
+}
+
+export interface DisksData {
+  disks: DiskRow[];
+  history: Array<{ timestamp: number; disks: DiskRow[] }>;
+  updated_at: number;
+  sample_interval_seconds: number;
+  thresholds: {
+    warning_free_percent: number;
+    critical_free_percent: number;
+  };
+  threshold_lines: string[];
+}
+
+export interface DockerDfData {
+  available: boolean;
+  error?: string;
+  checked_at?: number;
+  rows: Array<{
+    Type: string;
+    TotalCount: string;
+    Active: string;
+    Size: string;
+    Reclaimable: string;
+  }>;
+}
+
+export interface HistorySample {
+  timestamp: number;
+  severity: Severity;
+  reasons?: string[];
+  observations?: string[];
+  metrics: MetricsData;
+  mcp_rss_kib?: number;
+  mcp_count?: number;
+}
+
+export interface AttributionData {
+  keys: string[];
+  rows: Array<{
+    timestamp: number;
+    projects: Record<string, number>;
+  }>;
+}
+
+export interface SessionHistoryItem {
+  provider: string;
+  root_pid: number;
+  root_name: string;
+  project: string;
+  started_at: number;
+  first_seen: number;
+  last_seen: number;
+  peak_rss_kib: number;
+  peak_mcp_count: number;
+  persistent: boolean;
+  ended: boolean;
+  duration_seconds: number;
+}
+
+export interface IncidentDelivery {
+  channel: string;
+  label: string;
+  status: string;
+  attempts?: number;
+  attempted_at?: number;
+  finished_at?: number;
+  detail?: string;
+  reason?: string;
+}
+
+export interface IncidentRow {
+  id: string;
+  key: string;
+  kind?: string;
+  state: 'active' | 'resolved' | string;
+  severity: Severity;
+  reason: string;
+  opened_at: number;
+  updated_at: number;
+  resolved_at?: number | null;
+  revision?: number;
+  target_id?: string;
+  targets?: Array<{
+    id: string;
+    name: string;
+    root_pid: number;
+    rss_kib: number;
+    project?: string;
+    killable?: boolean;
+  }>;
+  decision?: {
+    choice?: 'acknowledge' | 'defer' | 'resume' | string;
+    at?: number;
+    until?: number;
+    actor?: string;
+  };
+  delivery?: Record<string, IncidentDelivery>;
+  history?: Array<{ at: number; event: string; severity?: string; reason?: string }>;
+}
+
+export interface IncidentsStore {
+  version?: number;
+  updated_at: number;
+  stale: boolean;
+  incidents: IncidentRow[];
+  reasons_7d?: Array<{ label: string; count: number; total_seconds: number }>;
+  delivery_unavailable?: boolean;
+}
+
+export interface TargetChild {
+  pid: number;
+  ppid: number;
+  name: string;
+  rss_kib: number;
+  swap_kib: number;
+  state: string;
+  age_seconds: number;
+}
+
+export interface TargetDetail {
+  id: string;
+  root_pid: number;
+  start_ticks?: number;
+  kind: string;
+  provider: string;
+  name: string;
+  cwd: string;
+  project: string;
+  projects: Array<{ project: string; rss_kib?: number; process_count?: number }>;
+  tasks: Array<{ thread_id: string; title?: string; title_status?: string; source?: string }>;
+  task_identity?: string;
+  identity_note: string;
+  rss_kib: number;
+  swap_kib: number;
+  age_seconds: number;
+  process_count: number;
+  mcp_tree_count: number;
+  member_names?: string[];
+  children?: TargetChild[];
+  tools?: Array<{ id: string; root_pid: number; name: string; project: string; rss_kib: number; process_count: number }>;
+  killable: boolean;
+  kill_block_reason: string;
+  impact: string;
+  recovery_note: string;
+  memory_note: string;
+  observed_at: number;
+}
+
+export interface ActionRecord {
+  id: string;
+  status: 'preview' | 'executing' | 'verifying' | 'remaining' | 'partial' | 'completed' | 'rejected' | 'expired' | 'unknown';
+  created_at?: number;
+  expires_at?: number;
+  checked_at?: number;
+  escalated_at?: number;
+  target: TargetDetail;
+  signalled: number[];
+  remaining: number[];
+  escalated_pids?: number[];
+  errors?: Array<{ pid: number; kind: string }>;
+  replacement_observed?: boolean;
+  message: string;
+}
+
+export interface ConfigRule {
+  key: string;
+  value: number | string | boolean | null;
+  kind: 'int' | 'float' | 'bool' | 'quiet';
+  editable: boolean;
+  min: number | null;
+  max: number | null;
+  description: string;
+  group: string;
+  default: number | string | boolean | null;
+}
+
+export interface ConfigRequestStatus {
+  id?: string;
+  key?: string;
+  value?: unknown;
+  requested_at?: number;
+  interval_seconds?: number;
+  daemon_updated_at?: number;
+  state?: 'pending' | 'applied' | 'failed';
+  message?: string;
+}
+
+export interface SettingsData {
+  config_path: string;
+  load_warnings: string[];
+  groups: string[];
+  rules: ConfigRule[];
+  disk_drives: string[];
+  disk_thresholds?: Record<string, Record<string, number>>;
+  disk_limit_keys?: Record<string, [number, number]>;
+  wsl_vhd_path: string;
+  project_roots: string[];
+  channels: Record<string, string>;
+  channel_errors: Record<string, string>;
+  config_request?: ConfigRequestStatus;
+  weekly_report?: { slot?: string; sent_at?: number; status?: string };
+  code_copies?: { level: string; detail: string; cli_commit?: string; web_commit?: string };
+}
+
+export interface PushKeyData {
+  available: boolean;
+  public_key?: string;
+  reason?: string;
+  subscriptions: number;
+}
+
+export interface PushDevice {
+  id: string;
+  label: string;
+  created_at: number;
+  host: string;
+}
+
+export interface AuditRecord {
+  time: string;
+  uid?: number;
+  actor?: string;
+  op: string;
+  id?: string;
+  action?: string;
+  ok: boolean;
+  error?: string;
+  detail?: Record<string, unknown>;
+}
