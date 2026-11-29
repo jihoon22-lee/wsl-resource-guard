@@ -981,12 +981,18 @@ WATCHDOG_FEED_SECONDS = 5
 
 def apply_config_request(settings: Settings, shared_dir: Path = SHARED_DIR,
                          now: float | None = None) -> dict | None:
-    """Apply a dashboard config change written by the service controller.
+    """Apply a dashboard config change (single key or batch) written by the service controller.
 
-    The guard owns config.toml, so the change is validated and written here
+    The guard owns config.toml, so every change is validated and written here
     with the same rules as `wrg config set`. Each request id is handled once;
     the outcome is saved for the dashboard to show.
     """
+    from .config import (
+        _drive_row,
+        is_web_editable,
+        validate_batch_relations,
+        write_config_batch,
+    )
     try:
         request = json.loads((shared_dir / "config-request.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -997,24 +1003,66 @@ def apply_config_request(settings: Settings, shared_dir: Path = SHARED_DIR,
     if load_state(result_path).get("id") == request["id"]:
         return None
     current = time.time() if now is None else now
+    is_batch = isinstance(request.get("changes"), dict) or isinstance(request.get("disk_thresholds"), dict)
     key = request.get("key")
-    result: dict[str, object] = {"id": request["id"], "key": key, "applied_at": current,
-                               "requested_at": request.get("requested_at"), "value": request.get("value")}
+    result: dict[str, object] = {
+        "id": request["id"],
+        "key": key if not is_batch else "batch",
+        "applied_at": current,
+        "requested_at": request.get("requested_at"),
+        "value": request.get("value") if not is_batch else None,
+    }
     try:
-        if key not in CONFIG_RULES or CONFIG_RULES[key][0] not in WEB_EDITABLE_KINDS:
-            raise ValueError("웹에서 바꿀 수 없는 설정입니다.")
         if current - float(request.get("requested_at") or 0) > CONFIG_REQUEST_MAX_AGE_SECONDS:
             raise ValueError("요청이 10분 넘게 처리되지 않아 만료됐습니다.")
-        value = coerce_config_value(key, request.get("value"))
-        if key in ZERO_DISABLES_ALERT and value == 0:
-            raise ValueError("경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.")
-        check_relations(Settings.load(settings.config_path), key, value)
-        write_config_value(settings.config_path, key, value)
-        result.update(ok=True, value=value, message=f"{key} = {value!r} 적용")
+        loaded = Settings.load(settings.config_path)
+        if is_batch:
+            raw_changes = request.get("changes") if isinstance(request.get("changes"), dict) else {}
+            raw_disks = request.get("disk_thresholds")
+            if raw_disks is not None and not isinstance(raw_disks, dict):
+                raise ValueError("disk_thresholds는 드라이브별 표여야 합니다.")
+            if not raw_changes and not raw_disks:
+                raise ValueError("변경할 설정이 없습니다.")
+            typed_changes: dict[str, object] = {}
+            for ckey, cval in raw_changes.items():
+                if not isinstance(ckey, str) or not is_web_editable(ckey):
+                    raise ValueError(f"{ckey}: 웹에서 바꿀 수 없는 설정입니다.")
+                typed = coerce_config_value(ckey, cval)
+                if ckey in ZERO_DISABLES_ALERT and typed == 0:
+                    raise ValueError(f"{ckey}: 경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.")
+                typed_changes[ckey] = typed
+            typed_disks: dict[str, dict[str, float]] | None = None
+            if raw_disks is not None:
+                typed_disks = {}
+                for drive, limits in raw_disks.items():
+                    if not isinstance(drive, str) or len(drive) != 1 or not drive.isalpha():
+                        raise ValueError("드라이브 문자가 올바르지 않습니다.")
+                    letter = drive.upper()
+                    if limits == {}:
+                        typed_disks[letter] = {}
+                    else:
+                        row, problem = _drive_row(letter, limits)
+                        if problem:
+                            raise ValueError(f"disk_thresholds.{letter}: {problem}")
+                        typed_disks[letter] = row
+            validate_batch_relations(loaded, typed_changes, typed_disks)
+            write_config_batch(settings.config_path, typed_changes, typed_disks)
+            total = len(typed_changes) + (len(typed_disks) if typed_disks is not None else 0)
+            result.update(ok=True, changes=typed_changes, disk_thresholds=typed_disks,
+                          message=f"설정 {total}건을 적용했습니다.")
+        else:
+            if not isinstance(key, str) or not is_web_editable(key):
+                raise ValueError("웹에서 바꿀 수 없는 설정입니다.")
+            value = coerce_config_value(key, request.get("value"))
+            if key in ZERO_DISABLES_ALERT and value == 0:
+                raise ValueError("경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.")
+            check_relations(loaded, key, value)
+            write_config_value(settings.config_path, key, value)
+            result.update(ok=True, value=value, message=f"{key} = {value!r} 적용")
     except (ValueError, TypeError, OSError) as exc:
         result.update(ok=False, message=str(exc))
     save_state(result_path, result, durable=True)
-    print(f"config request id={request['id']} key={key} ok={result['ok']}", flush=True)
+    print(f"config request id={request['id']} key={result['key']} ok={result['ok']}", flush=True)
     return result
 
 

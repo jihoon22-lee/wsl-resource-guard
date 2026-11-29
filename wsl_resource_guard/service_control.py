@@ -30,6 +30,27 @@ import urllib.request
 
 from .owner_worker import LOG_TAILS, MAX_LOG_LINES
 from . import atomic, paseo
+from .controller_helpers import (
+    HEALTH_STALE_SECONDS,
+    HEALTH_TIMEOUT_SECONDS,
+    NoRedirect as _NoRedirect,
+    PUSH_DEVICE_ID_RE,
+    _probe_opener,
+    atomic_json,
+    container_runtime as _container_runtime,
+    http_health as _http_health,
+    memory_limit as _memory_limit,
+    probe_url,
+    push_device_id,
+    rotate_lines,
+    sanitize_push_devices,
+    service_url as _service_url,
+    tail_lines,
+    unit_detail,
+    validate_log_since,
+    validate_service_name,
+    validate_service_url,
+)
 
 REGISTRY = Path('/var/lib/wrg-services/registry.json')
 # Root-written, owner-group-readable hand-off to the guard daemon (which runs
@@ -70,132 +91,12 @@ class ControlError(Exception):
         self.code = code
 
 
-def _memory_limit(raw: str) -> int | None:
-    """systemd MemoryHigh/MemoryMax in bytes; 'infinity' or junk means no limit."""
-    return int(raw) if raw.isdigit() and int(raw) < 2**63 else None
-
-
-# A registered URL counts as up for any HTTP answer below 500: login pages and
-# 401/403 still prove the app is serving. Timeouts and 5xx count as down.
-HEALTH_TIMEOUT_SECONDS = 4
-HEALTH_STALE_SECONDS = 180
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect answer already proves the app serves; never follow it to another host."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_probe_opener = urllib.request.build_opener(_NoRedirect).open
-
-
-def probe_url(url: str, opener=_probe_opener) -> dict:
-    started = time.monotonic()
-    result = {'checked_at': time.time()}
-    try:
-        with opener(urllib.request.Request(url, method='GET',
-                                           headers={'User-Agent': 'wrg-health/1'}),
-                    timeout=HEALTH_TIMEOUT_SECONDS) as response:
-            status = response.status
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        exc.close()  # An HTTP error still carries an open response body.
-    except http.client.HTTPException as exc:
-        result.update(ok=False, status=None, error=f'HTTP 응답 형식 오류 ({type(exc).__name__})')
-        return result
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        reason = getattr(exc, 'reason', exc)
-        result.update(ok=False, status=None, error=f'{type(reason).__name__}: {reason}'[:200])
-        return result
-    result.update(ok=status < 500, status=status,
-                  latency_ms=round((time.monotonic() - started) * 1000))
-    if status >= 500:
-        result['error'] = f'HTTP {status}'
-    return result
-
-
-def _container_runtime(containers: list[dict]) -> tuple:
-    return tuple(sorted((c['id'], c['state'].get('StartedAt', '')) for c in containers))
-
-
-def _http_health(health: dict, runtime) -> dict:
-    result = {k: v for k, v in health.items() if k not in ('url', '_runtime')}
-    if health.get('_runtime') != runtime:
-        return {'ok': None, 'status': None, 'checked_at': None,
-                'error': '서비스 실행이 변경돼 HTTP 응답을 다시 확인 중입니다.'}
-    checked = health.get('checked_at')
-    if (type(checked) not in (int, float)
-            or not 0 <= time.time() - checked <= HEALTH_STALE_SECONDS):
-        result.update(ok=None, status=None, stale=True,
-                      error='최근 HTTP 검사 결과를 확인할 수 없습니다.')
-    return result
-
-
-def _service_url(origin: str, port: int | None) -> str:
-    """Dashboard URL for a known app port, derived from the site origin.
-
-    rsplit on ':' mis-parses an origin that has no port; split the URL properly.
-    """
-    if not port:
-        return ''
-    try:
-        parsed = urlsplit(origin)
-        host = parsed.hostname
-    except ValueError:
-        return ''
-    if not host:
-        return ''
-    if ':' in host:  # IPv6 literal
-        host = f'[{host}]'
-    return f'{parsed.scheme or "https"}://{host}:{port}'
-
-
-def unit_detail(state: dict) -> str:
-    # An active oneshot's launcher exited; that does not mean its app stopped.
-    # Describe systemd activation, without claiming continuous app health.
-    if (state.get('ActiveState') == 'active' and state.get('SubState') == 'exited'
-            and state.get('Type') == 'oneshot' and state.get('RemainAfterExit') == 'yes'):
-        return '시작 완료 · 활성 상태 유지'
-    return state.get('SubState', '')
-
-
 def command(*args: str, timeout: int = 70, check: bool = True) -> str:
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
                             env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'})
     if check and result.returncode:
         raise ControlError((result.stderr.strip() or result.stdout.strip() or f'{args[0]} failed')[-3000:])
     return result.stdout.strip()
-
-
-def atomic_json(path: Path, value: object, mode: int = 0o600) -> None:
-    atomic.write_json(path, value, mode=mode, indent=2, trailing_newline=True)
-
-
-def rotate_lines(path: Path, max_bytes: int, keep_lines: int) -> None:
-    try:
-        if path.stat().st_size <= max_bytes:
-            return
-    except OSError:
-        return
-    atomic.write_text(path, '\n'.join(tail_lines(path, keep_lines)) + '\n')
-
-
-def tail_lines(path: Path, count: int, max_bytes: int = 4 * 1024 * 1024) -> list[str]:
-    try:
-        with path.open('rb') as handle:
-            handle.seek(0, 2)
-            size = handle.tell()
-            offset = max(0, size - max_bytes)
-            handle.seek(offset)
-            data = handle.read(max_bytes)
-        lines = data.decode('utf-8', errors='replace').splitlines()
-        if offset and lines:
-            lines.pop(0)
-        return lines[-count:]
-    except FileNotFoundError:
-        return []
 
 
 class Controller:
@@ -297,19 +198,86 @@ class Controller:
                                    '처리 결과를 확인한 뒤 다시 변경하세요.', code='config_pending')
             return self._request_config_change_locked(key, value, actor)
 
+    def request_config_batch(self, changes: object, disk_thresholds: object = None, actor: str = '') -> dict:
+        """Queue a batch of allowed config changes (+ optional per-drive thresholds) for the guard daemon."""
+        with self.mutation(wait=5):
+            pending = self.config_request_status()
+            if pending.get('state') == 'pending':
+                raise ControlError(f'{pending.get("key", "설정")} 적용 대기 중입니다. '
+                                   '처리 결과를 확인한 뒤 다시 변경하세요.', code='config_pending')
+            return self._request_config_batch_locked(changes, disk_thresholds, actor)
+
+    def _request_config_batch_locked(self, changes: object, disk_thresholds: object, actor: str) -> dict:
+        from .config import (ZERO_DISABLES_ALERT, _drive_row, coerce_config_value,
+                             is_web_editable, validate_batch_relations)
+        if changes is None:
+            changes = {}
+        if not isinstance(changes, dict) or len(changes) > 64:
+            raise ControlError('변경할 설정 목록 형식이 올바르지 않습니다.')
+        if disk_thresholds is not None and (not isinstance(disk_thresholds, dict) or len(disk_thresholds) > 26):
+            raise ControlError('드라이브별 임계값 형식이 올바르지 않습니다.')
+        if not changes and not disk_thresholds:
+            raise ControlError('변경할 설정이 없습니다.')
+        typed_changes: dict[str, object] = {}
+        for key, value in changes.items():
+            if not isinstance(key, str) or not is_web_editable(key):
+                raise ControlError(f'{key}: 웹에서 바꿀 수 없는 설정입니다.')
+            try:
+                typed = coerce_config_value(key, value)
+            except ValueError as exc:
+                raise ControlError(f'{key}: {exc}') from None
+            if key in ZERO_DISABLES_ALERT and typed == 0:
+                raise ControlError(f'{key}: 경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.')
+            typed_changes[key] = typed
+        typed_disks: dict[str, dict[str, float]] | None = None
+        if disk_thresholds is not None:
+            typed_disks = {}
+            for drive, limits in disk_thresholds.items():
+                if not isinstance(drive, str) or len(drive) != 1 or not drive.isalpha():
+                    raise ControlError('드라이브 문자가 올바르지 않습니다.')
+                letter = drive.upper()
+                if limits == {}:
+                    typed_disks[letter] = {}
+                else:
+                    row, problem = _drive_row(letter, limits)
+                    if problem:
+                        raise ControlError(f'disk_thresholds.{letter}: {problem}')
+                    typed_disks[letter] = row
+        settings = self._owner_settings()
+        try:
+            validate_batch_relations(settings, typed_changes, typed_disks)
+        except ValueError as exc:
+            raise ControlError(str(exc)) from None
+        request: dict[str, object] = {
+            'id': os.urandom(8).hex(),
+            'key': 'batch',
+            'changes': typed_changes,
+            'actor': actor[:160],
+            'requested_at': time.time(),
+            'interval_seconds': settings.interval_seconds,
+        }
+        if typed_disks is not None:
+            request['disk_thresholds'] = typed_disks
+        self.write_shared('config-request.json', request)
+        self._wake_guard()
+        total = len(typed_changes) + (len(typed_disks) if typed_disks is not None else 0)
+        return {
+            'message': f'설정 {total}건 일괄 변경을 요청했습니다. Guard에 즉시 반영 신호를 보냈습니다.',
+            'id': request['id'],
+            'interval_seconds': settings.interval_seconds,
+        }
+
     def _request_config_change_locked(self, key: object, value: object, actor: str) -> dict:
-        from .config import (CONFIG_RULES, WEB_EDITABLE_KINDS, check_relations,
-                             coerce_config_value)
-        if not isinstance(key, str) or key not in CONFIG_RULES \
-                or CONFIG_RULES[key][0] not in WEB_EDITABLE_KINDS:
-            raise ControlError('웹에서는 범위가 정해진 숫자 설정만 바꿀 수 있습니다.')
+        from .config import (ZERO_DISABLES_ALERT, check_relations,
+                             coerce_config_value, is_web_editable)
+        if not isinstance(key, str) or not is_web_editable(key):
+            raise ControlError('웹에서는 허용된 설정만 바꿀 수 있습니다.')
         try:
             typed = coerce_config_value(key, value)
             settings = self._owner_settings()
             check_relations(settings, key, typed)
         except ValueError as exc:
             raise ControlError(f'{key}: {exc}') from None
-        from .config import ZERO_DISABLES_ALERT
         if key in ZERO_DISABLES_ALERT and typed == 0:
             raise ControlError(f'{key}: 경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.')
         request = {'id': os.urandom(8).hex(), 'key': key, 'value': typed,
@@ -324,15 +292,21 @@ class Controller:
     def _read_config_request(self) -> dict:
         from .safe_read import read_text
         try:
-            request = json.loads(read_text(self.shared / 'config-request.json', max_bytes=16384))
+            request = json.loads(read_text(self.shared / 'config-request.json', max_bytes=32768))
             if (not isinstance(request, dict) or not isinstance(request.get('id'), str)
                     or not request['id'] or len(request['id']) > 64
-                    or not isinstance(request.get('key'), str)
-                    or type(request.get('value')) not in (int, float)
-                    or not math.isfinite(request['value'])
                     or type(request.get('requested_at')) not in (int, float)
                     or not math.isfinite(request['requested_at'])):
                 raise ValueError('Malformed config request')
+            is_batch = isinstance(request.get('changes'), dict) or isinstance(request.get('disk_thresholds'), dict)
+            if not is_batch:
+                val = request.get('value')
+                valid_val = (
+                    (type(val) in (int, float) and math.isfinite(val))
+                    or isinstance(val, (str, bool))
+                )
+                if not isinstance(request.get('key'), str) or not valid_val:
+                    raise ValueError('Malformed config request')
             return request
         except FileNotFoundError:
             return {}
@@ -452,6 +426,53 @@ class Controller:
         if not sent:
             raise ControlError(f'푸시를 보내지 못했습니다: {detail}')
         return {'message': f'테스트 푸시를 {sent}/{attempted}대에 보냈습니다.'}
+
+    def push_devices(self) -> dict:
+        """List registered push devices with opaque hashed IDs (never raw endpoints/keys)."""
+        return {'devices': sanitize_push_devices(self._push_subscriptions())}
+
+    def push_delete_device(self, device_id: object) -> dict:
+        from . import webpush
+        if not isinstance(device_id, str) or not PUSH_DEVICE_ID_RE.fullmatch(device_id):
+            raise ControlError('삭제할 기기 ID가 올바르지 않습니다.')
+        with self.mutation(wait=5):
+            subs = self._push_subscriptions()
+            kept = [s for s in subs if push_device_id(str(s.get('endpoint', ''))) != device_id]
+            if len(kept) == len(subs):
+                raise ControlError('해당 푸시 기기를 찾을 수 없습니다.')
+            self.write_shared(webpush.SUBSCRIPTIONS_FILE, kept)
+            return {'message': f'푸시 기기를 삭제했습니다. 남은 기기 {len(kept)}대.', 'subscriptions': len(kept)}
+
+    def push_test_device(self, device_id: object) -> dict:
+        from . import webpush
+        if not isinstance(device_id, str) or not PUSH_DEVICE_ID_RE.fullmatch(device_id):
+            raise ControlError('테스트할 기기 ID가 올바르지 않습니다.')
+        vapid = self.read_shared(webpush.VAPID_FILE)
+        if not vapid.get('private_key'):
+            raise ControlError('푸시 VAPID 키가 아직 준비되지 않았습니다.')
+        subs = self._push_subscriptions()
+        target = next((s for s in subs if push_device_id(str(s.get('endpoint', ''))) == device_id), None)
+        if target is None:
+            raise ControlError('해당 푸시 기기를 찾을 수 없습니다.')
+        subject = vapid.get('subject') or self.load().get('origin', '') or 'https://localhost'
+        try:
+            normalized = webpush.validate_subscription(target)
+        except ValueError as exc:
+            raise ControlError(f'구독 형식이 올바르지 않습니다: {exc}') from None
+        ok, detail, gone = webpush.send(
+            normalized, vapid, subject,
+            {'title': 'Resource Guard 개별 기기 테스트', 'body': '선택한 기기로 경보 푸시가 정상 도착합니다.',
+             'severity': 'test', 'tag': 'wrg-test-device', 'url': '/#settings'},
+        )
+        if gone:
+            with self.mutation(wait=5):
+                kept = [s for s in self._push_subscriptions() if s.get('endpoint') != target.get('endpoint')]
+                self.write_shared(webpush.SUBSCRIPTIONS_FILE, kept)
+            raise ControlError(f'구독이 만료돼 목록에서 제거했습니다 ({detail}).')
+        if not ok:
+            raise ControlError(f'개별 기기 푸시 전송 실패: {detail}')
+        label = target.get('label') or device_id
+        return {'message': f'{label} 기기로 테스트 푸시를 보냈습니다 ({detail}).'}
 
     def snooze_until(self) -> float:
         until = self.read_shared('alert-snooze.json').get('until')
@@ -823,23 +844,16 @@ class Controller:
             row['error'] = row['error'] or '시작 절차의 자동 실행 플래그가 설정과 다릅니다. 자동 실행 설정을 다시 적용하세요.'
 
     def register(self, key: str, name: str | None = None, url: str | None = None) -> dict:
-        if name is not None and (not isinstance(name, str) or not 1 <= len(name.strip()) <= 80
-                                 or any(ord(ch) < 32 for ch in name)):
-            raise ControlError('표시 이름은 1~80자여야 합니다.')
+        if name is not None:
+            try:
+                name = validate_service_name(name)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
         if url is not None:
-            if not isinstance(url, str) or len(url) > 2048 or any(ch.isspace() or ord(ch) < 32 for ch in url):
-                raise ControlError('접속 URL이 올바르지 않습니다.')
             try:
-                parsed = urlsplit(url)
+                url = validate_service_url(url)
             except ValueError as exc:
-                raise ControlError('접속 URL이 올바르지 않습니다.') from exc
-            if url and (parsed.scheme not in ('https', 'http') or not parsed.hostname
-                        or parsed.username or parsed.password):
-                raise ControlError('접속 URL은 인증정보 없는 HTTP(S) 주소여야 합니다.')
-            try:
-                parsed.port
-            except ValueError as exc:
-                raise ControlError('접속 URL 포트가 올바르지 않습니다.') from exc
+                raise ControlError(str(exc)) from None
         with self.mutation():
             data = self.load()
             if any(s['key'] == key for s in data['services']):
@@ -875,6 +889,37 @@ class Controller:
                 self._sync_launch_autostart(entry)
                 return {'message': f"현재 실행·자동 실행 상태를 유지해 등록했습니다. 시작은 {entry['launcher']} 절차를 사용합니다."}
             return {'message': '현재 실행·자동 실행 상태를 유지해 등록했습니다.'}
+
+    def update_service(self, identifier: str, name: object = None, url: object = None) -> dict:
+        """Update display name and/or access URL for an already-registered service."""
+        if name is None and url is None:
+            raise ControlError('변경할 이름 또는 접속 URL을 입력하세요.')
+        clean_name: str | None = None
+        clean_url: str | None = None
+        if name is not None:
+            try:
+                clean_name = validate_service_name(name)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+        if url is not None:
+            try:
+                clean_url = validate_service_url(url)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+        with self.mutation():
+            data = self.load()
+            entry = next((s for s in data['services'] if s['id'] == identifier), None)
+            if entry is None:
+                raise ControlError('등록된 서비스를 찾을 수 없습니다.')
+            if clean_name is not None:
+                entry['name'] = clean_name
+            if clean_url is not None:
+                if entry.get('url') != clean_url:
+                    self._health.pop(identifier, None)
+                entry['url'] = clean_url
+            atomic_json(self.registry, data)
+            return {'message': f"{entry['name']} 서비스 정보를 수정했습니다.",
+                    'id': entry['id'], 'name': entry['name'], 'url': entry.get('url', '')}
 
     def _set_autostart(self, data: dict, entry: dict, enabled: bool, containers: list[dict]) -> None:
         if entry['kind'] == 'systemd':
@@ -979,19 +1024,28 @@ class Controller:
                 self.run('docker', 'stop', *running)
             return self._start_launcher(owner, entry, wait=False, rerun=operation == 'restart')
 
-    def logs(self, identifier: str, lines: int = 80) -> dict:
+    def logs(self, identifier: str, lines: int = 80, container: object = None, since: object = None) -> dict:
         # Keep direct callers and socket requests on the same bounded contract.
         try:
             lines = int(lines) if type(lines) in (int, str) else 80
         except ValueError:
             lines = 80
         lines = min(max(lines, 1), MAX_LOG_LINES)
+        try:
+            since_str = validate_log_since(since)
+        except ValueError as exc:
+            raise ControlError(str(exc)) from None
+        container_name = container.strip() if isinstance(container, str) and container.strip() else None
         entry = next((s for s in self.load()['services'] if s['id'] == identifier), None)
         if entry is None:
             raise ControlError('등록된 서비스를 찾을 수 없습니다.')
+        container_names: list[str] = []
         if entry['kind'] == 'systemd':
-            output = self.run('journalctl', '-u', entry['target'], '-n', str(lines), '--no-pager', '-o', 'short-iso')
-            if entry['target'] in LOG_TAILS:
+            args = ['journalctl', '-u', entry['target'], '-n', str(lines), '--no-pager', '-o', 'short-iso']
+            if since_str:
+                args.append('--since=' + since_str)
+            output = self.run(*args)
+            if not since_str and entry['target'] in LOG_TAILS:
                 try:
                     auxiliary = self._owner_read('logs', {'target': entry['target'], 'lines': lines})
                     if not isinstance(auxiliary, str):
@@ -1000,22 +1054,40 @@ class Controller:
                     auxiliary = f'[보조 로그 읽기 실패: {type(exc).__name__}]'
                 output += '\n\n' + auxiliary
         else:
+            all_containers = self.containers(entry['target'])[:12]
+            container_names = [c['name'] for c in all_containers]
+            if container_name is not None:
+                selected = [c for c in all_containers if c['name'] == container_name]
+                if not selected:
+                    raise ControlError('선택한 컨테이너를 찾을 수 없습니다.')
+            else:
+                selected = all_containers
             chunks = []
-            for container in self.containers(entry['target'])[:12]:
+            for item in selected:
+                cmd = ['docker', 'logs', '--tail', str(lines)]
+                if since_str:
+                    cmd.extend(['--since', since_str])
+                cmd.append(item['id'])
                 # Docker logs writes application stderr to stderr; capture both streams.
                 if self.run is command:
-                    # Container output is arbitrary bytes; never fail the whole view on decoding.
-                    result = subprocess.run(['docker', 'logs', '--tail', str(lines), container['id']],
+                    result = subprocess.run(cmd,
                                             capture_output=True, text=True, encoding='utf-8',
                                             errors='replace', timeout=15,
                                             env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
                                                  'LANG': 'C.UTF-8', 'HOME': '/root'})
                     text = result.stdout + result.stderr
                 else:
-                    text = self.run('docker', 'logs', '--tail', str(lines), container['id'])
-                chunks.append(f"[{container['name']}]\n{text[-12000:]}")
+                    text = self.run(*cmd)
+                if len(selected) > 1 or not since_str:
+                    chunks.append(f"[{item['name']}]\n{text[-12000:]}" if len(selected) > 1 else text[-24000:])
+                elif text:
+                    chunks.append(text[-24000:])
             output = '\n'.join(chunks)
-        return {'text': output.encode('utf-8')[-100000:].decode('utf-8', errors='ignore')}
+        return {
+            'text': output.encode('utf-8')[-100000:].decode('utf-8', errors='ignore'),
+            'containers': container_names,
+            'fetched_at': time.time(),
+        }
 
     def restore(self, dry_run: bool = False, wait: bool = False) -> dict:
         """Boot recovery applies each registered Compose project's autostart setting.
@@ -1596,7 +1668,8 @@ class Controller:
         from .processes import descendants_of
         snapshot, pid, metadata, _owner = self._action_snapshot(identifier)
         result = describe_target(snapshot, pid, metadata)
-        members = {p.pid for p in descendants_of(pid, snapshot.processes)}
+        descendants = descendants_of(pid, snapshot.processes)
+        members = {p.pid for p in descendants}
         groups = [g for g in snapshot.mcp_groups if g.root_pid in members]
         result['tools_total'] = len(groups)
         result['tools'] = [{ 'id': process_identity(snapshot.processes[g.root_pid]), 'root_pid': g.root_pid,
@@ -1604,6 +1677,12 @@ class Controller:
                             'age_seconds': g.age_seconds,
                             'process_count': g.process_count}
                            for g in groups[:64]]
+        top_children = sorted(descendants, key=lambda p: p.rss_kib, reverse=True)[:32]
+        result['children'] = [
+            {'pid': p.pid, 'ppid': p.ppid, 'name': p.name, 'rss_kib': p.rss_kib,
+             'swap_kib': p.swap_kib, 'state': p.state, 'age_seconds': p.age_seconds}
+            for p in top_children
+        ]
         result['observed_at'] = time.time()
         return result
 
@@ -1640,6 +1719,13 @@ class Controller:
                     except ControlError:
                         snapshot, _, metadata, owner = self._action_snapshot()
                     return actions.execute(identifier, snapshot, metadata, actor, owner.pw_uid)
+                if operation == 'escalate':
+                    records = actions.load()
+                    record = records.get(identifier)
+                    if not record or record.get('actor') != actor:
+                        raise ControlError('조치 기록을 찾을 수 없습니다.', code='action_not_found')
+                    snapshot, _, _, owner = self._action_snapshot()
+                    return actions.escalate(identifier, snapshot, actor, owner.pw_uid)
                 snapshot, _, _, _ = self._action_snapshot()
                 return actions.status(identifier, snapshot, actor)
             except ValueError as exc:
@@ -1670,9 +1756,15 @@ class Controller:
         detail = {k: request[k] for k in ('minutes', 'pids', 'value') if k in request}
         if isinstance(result, dict) and isinstance(result.get('killed'), list):
             detail['killed'] = result['killed']
-        if request.get('op') in ('action-preview', 'action-execute') and isinstance(result, dict):
+        if request.get('op') in ('action-preview', 'action-execute', 'action-escalate') and isinstance(result, dict):
             detail.update(operation_id=result.get('id'), status=result.get('status'),
-                          signalled=result.get('signalled', []))
+                          signalled=result.get('signalled', []),
+                          escalated_pids=result.get('escalated_pids', []))
+        if request.get('op') == 'config-batch':
+            if isinstance(request.get('changes'), dict):
+                detail['changes'] = list(request['changes'].keys())
+            if isinstance(request.get('disk_thresholds'), dict):
+                detail['disk_thresholds'] = list(request['disk_thresholds'].keys())
         if request.get('op') == 'incident-decision':
             detail['choice'] = request.get('choice')
         if detail:
@@ -1688,7 +1780,9 @@ class Controller:
             return self.incidents(request.get('id'))
         if op == 'target-detail':
             return self.target_detail(request.get('id'))
-        if op in ('action-preview', 'action-execute', 'action-status'):
+        if op in ('action-preview', 'action-execute', 'action-escalate', 'action-status'):
+            if op == 'action-escalate' and request.get('confirmed') is not True:
+                raise ControlError('강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
             result = self.action_operation(op.removeprefix('action-'), request.get('id'), str(request.get('actor', '')))
             if op != 'action-status':
                 error = '종료 요청 미실행 또는 일부 처리 실패' if result.get('status') in ('rejected', 'partial', 'unknown', 'expired') else ''
@@ -1730,6 +1824,8 @@ class Controller:
             return self.push_key()
         if op == 'push-status':
             return self.push_status(request.get('subscription'))
+        if op == 'push-devices':
+            return self.push_devices()
         if op == 'audit':
             from .storage import ControllerDB
             if ControllerDB.exists(self.registry.parent):
@@ -1742,10 +1838,17 @@ class Controller:
                     continue
             return records
         if op == 'logs':
-            return self.logs(str(request.get('id', '')), request.get('lines', 80))
+            return self.logs(
+                str(request.get('id', '')),
+                request.get('lines', 80),
+                container=request.get('container'),
+                since=request.get('since'),
+            )
         try:
             if op == 'register':
                 result = self.register(str(request.get('key', '')), request.get('name'), request.get('url'))
+            elif op == 'service-update':
+                result = self.update_service(str(request.get('id', '')), request.get('name'), request.get('url'))
             elif op == 'action':
                 result = self.act(str(request.get('id', '')), str(request.get('action', '')),
                                   request.get('confirmed') is True, 'web' if uid == web_uid else 'cli')
@@ -1765,11 +1868,18 @@ class Controller:
                 result = self.push_subscribe(request.get('subscription'), request.get('label'))
             elif op == 'push-unsubscribe':
                 result = self.push_unsubscribe(request.get('endpoint'))
+            elif op == 'push-delete':
+                result = self.push_delete_device(request.get('id'))
             elif op == 'push-test':
                 result = self.push_test()
+            elif op == 'push-test-device':
+                result = self.push_test_device(request.get('id'))
             elif op == 'config-change':
                 result = self.request_config_change(request.get('key'), request.get('value'),
                                                     str(request.get('actor', '')))
+            elif op == 'config-batch':
+                result = self.request_config_batch(request.get('changes'), request.get('disk_thresholds'),
+                                                   str(request.get('actor', '')))
             elif op == 'kill-stale':
                 if uid == web_uid:
                     raise ControlError('대상을 개별 확인한 뒤 종료하세요.', code='preview_required')

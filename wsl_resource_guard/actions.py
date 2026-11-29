@@ -147,3 +147,54 @@ class Actions:
         row['checked_at'] = time.time()
         self.save(rows)
         return self.public(row)
+
+    def escalate(self, token, snapshot, actor, uid):
+        """2nd-step confirmed SIGKILL escalation strictly for remaining verified members."""
+        from .processes import kill_block_reason, signal_verified_process
+        rows = self.load()
+        row = rows.get(token)
+        if row is None or row.get('actor') != actor:
+            raise ValueError('조치 기록을 찾을 수 없습니다.')
+        if row.get('escalated_at'):
+            return self.public(row)  # Idempotent: at most one SIGKILL pass per action token.
+        if row['status'] not in ('remaining', 'partial'):
+            raise ValueError('SIGTERM 이후 남아 있는 프로세스가 있을 때만 강제 종료(SIGKILL)를 요청할 수 있습니다.')
+        if row['boot'] != boot_id():
+            row.update(status='unknown', message='시스템이 재시작돼 강제 종료를 보낼 수 없습니다.')
+            self.save(rows)
+            return self.public(row)
+        member_ticks = {m['pid']: m['start_ticks'] for m in row.get('members', [])}
+        targets = []
+        for pid in list(row.get('remaining', [])):
+            expected_ticks = member_ticks.get(pid)
+            process = snapshot.processes.get(pid)
+            if (expected_ticks is None or process is None
+                    or process.start_ticks != expected_ticks
+                    or process.uid != uid or process.state in ('Z', 'X')):
+                continue
+            if kill_block_reason(process):
+                raise ValueError('보호된 실행기 또는 서비스가 포함돼 있어 강제 종료할 수 없습니다.')
+            targets.append(process)
+        if not targets:
+            row.update(status='completed', remaining=[],
+                       message='남아 있던 프로세스가 이미 종료됐습니다. 강제 종료를 보내지 않았습니다.')
+            self.save(rows)
+            return self.public(row)
+        row.update(status='executing', escalated_at=time.time(), escalated_pids=[],
+                   progress_at=time.time(),
+                   message='남은 프로세스에 강제 종료(SIGKILL)를 보내고 있습니다.')
+        self.save(rows)  # Durable before the first SIGKILL.
+        for process in targets:
+            try:
+                if signal_verified_process(process, uid, signal.SIGKILL):
+                    row['escalated_pids'].append(process.pid)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                row['errors'].append({'pid': process.pid, 'kind': type(exc).__name__})
+                break
+            row['progress_at'] = time.time()
+            self.save(rows)
+        row.update(status='partial' if row['errors'] else 'verifying',
+                   message='일부 프로세스에 강제 종료를 보내지 못했습니다.' if row['errors'] else
+                           '남은 프로세스에 강제 종료(SIGKILL)를 보냈습니다. 종료 여부를 확인 중입니다.')
+        self.save(rows)
+        return self.public(row)

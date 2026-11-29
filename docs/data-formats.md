@@ -139,7 +139,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 종류 | 연산 |
 |---|---|
-| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `action-status` |
-| 변경 | `register`, `action`, `restore`, `snooze`, `incident-decision`, `config-change`, `push-subscribe`, `push-unsubscribe`, `push-test`, `action-preview`, `action-execute`, `kill`, `kill-stale` |
+| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `push-devices`, `action-status` |
+| 변경 | `register`, `service-update`, `action`, `restore`, `snooze`, `incident-decision`, `config-change`, `config-batch`, `push-subscribe`, `push-unsubscribe`, `push-delete`, `push-test`, `push-test-device`, `action-preview`, `action-execute`, `action-escalate`, `kill`, `kill-stale` |
 
-변경 연산은 감사 기록(`/var/lib/wrg-services/audit.jsonl`)에 식별자와 결과만 남깁니다. `push-key`는 조회지만 첫 호출 때 푸시 키를 만듭니다. 웹 계정의 요청 중 `kill`·`kill-stale`·`restore`와, Tailscale 서비스를 끄거나 다시 시작하는 `action`은 거부합니다.
+변경 연산은 감사 기록(`/var/lib/wrg-services/controller.db`, 구형 `/var/lib/wrg-services/audit.jsonl` 자동 임포트·백업 보존)에 식별자와 결과만 남깁니다. `push-key`는 조회지만 첫 호출 때 푸시 키를 만듭니다. 웹 계정의 요청 중 `kill`·`kill-stale`·`restore`와, Tailscale 서비스를 끄거나 다시 시작하는 `action`은 거부합니다.
