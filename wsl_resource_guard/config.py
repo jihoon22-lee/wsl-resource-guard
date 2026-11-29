@@ -84,9 +84,16 @@ ZERO_DISABLES_ALERT = frozenset({
 })
 
 # Keys the dashboard may change (through the guard daemon): numeric
-# thresholds and intervals with fixed ranges. Channel switches and text
-# values stay terminal-only so a web session cannot silence alerting.
+# thresholds and intervals with fixed ranges, plus non-silencing schedule/quiet
+# controls. Channel switches and 0-disables-alert values stay terminal-only.
 WEB_EDITABLE_KINDS = ("int", "float")
+WEB_EXTRA_EDITABLE_KEYS = frozenset({"alert_quiet_hours", "weekly_report_enabled"})
+
+
+def is_web_editable(key: str) -> bool:
+    return key in CONFIG_RULES and (
+        CONFIG_RULES[key][0] in WEB_EDITABLE_KINDS or key in WEB_EXTRA_EDITABLE_KEYS
+    )
 
 # Settings view grouping: ordered (panel title, keys). Every CONFIG_RULES key
 # must appear exactly once — test_config.py asserts the coverage.
@@ -395,6 +402,124 @@ def write_config_value(path: Path, key: str, value) -> None:
         raise ValueError(f"설정 파일이 손상되어 있습니다: {exc}") from None
     if parsed.get(key) != value:
         raise ValueError(f"{key} 치환 결과를 확인할 수 없습니다. {path}를 직접 수정하세요.")
+    atomic.write_text(path, new_text, mode=0o644)
+
+
+def validate_batch_relations(
+    settings: "Settings",
+    changes: dict[str, Any],
+    disk_thresholds: dict[str, dict[str, float]] | None = None,
+) -> None:
+    """Validate all CONFIG_RELATIONS, CONFIG_OPTIONAL_RELATIONS, and per-drive
+    limits against the combined proposed settings state."""
+    from dataclasses import replace
+    proposed_disks = {k: dict(v) for k, v in settings.disk_thresholds.items()}
+    if disk_thresholds is not None:
+        for drive, row in disk_thresholds.items():
+            letter = str(drive).upper()
+            if not row:
+                proposed_disks.pop(letter, None)
+            else:
+                proposed_disks[letter] = dict(row)
+    proposed = replace(settings, **{k: v for k, v in changes.items() if hasattr(settings, k)},
+                       disk_thresholds=proposed_disks)
+    for bigger, smaller in CONFIG_RELATIONS:
+        left = getattr(proposed, bigger)
+        right = getattr(proposed, smaller)
+        if isinstance(left, (int, float)) and isinstance(right, (int, float)) and left <= right:
+            raise ValueError(f"{bigger}({left:g})는 {smaller}({right:g})보다 커야 합니다.")
+    for bigger, smaller in CONFIG_OPTIONAL_RELATIONS:
+        left = getattr(proposed, bigger)
+        right = getattr(proposed, smaller)
+        if left > 0 and right > 0 and left <= right:
+            raise ValueError(f"{bigger}({left:g})는 {smaller}({right:g})보다 커야 합니다. 0은 사용 안 함입니다.")
+    for drive in sorted(proposed.disk_thresholds):
+        problem = drive_limit_problem(proposed, drive)
+        if problem:
+            raise ValueError(f"드라이브별 기준이 맞지 않습니다. disk_thresholds.{problem}")
+
+
+def _set_root_key_in_lines(lines: list[str], key: str, value: Any) -> list[str]:
+    line = f"{key} = {_toml_literal(value)}"
+    key_line = re.compile(rf"""(?:{re.escape(key)}|"{re.escape(key)}"|'{re.escape(key)}')\s*=""")
+    in_table = False
+    replaced = False
+    for index, existing in enumerate(lines):
+        stripped = existing.lstrip()
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_table = True
+            continue
+        if not in_table and key_line.match(stripped):
+            lines[index] = line + "\n"
+            replaced = True
+            break
+    if not replaced:
+        insert_at = next(
+            (i for i, existing in enumerate(lines) if existing.lstrip().startswith("[")),
+            len(lines),
+        )
+        lines.insert(insert_at, line + "\n")
+    return lines
+
+
+def _set_disk_table_in_lines(lines: list[str], drive: str, limits: dict[str, float]) -> list[str]:
+    """Replace, insert, or remove a `[disk_thresholds.<DRIVE>]` section."""
+    header_re = re.compile(rf"""^\[\s*disk_thresholds\.{re.escape(drive)}\s*\]\s*(?:#.*)?$""", re.IGNORECASE)
+    out: list[str] = []
+    skip = False
+    for existing in lines:
+        stripped = existing.lstrip()
+        if stripped.startswith("["):
+            if header_re.match(stripped.strip()):
+                skip = True
+                continue
+            skip = False
+        if not skip:
+            out.append(existing)
+    if limits:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        if out and out[-1].strip():
+            out.append("\n")
+        out.append(f"[disk_thresholds.{drive}]\n")
+        for k, v in limits.items():
+            out.append(f"{k} = {_toml_literal(v)}\n")
+    return out
+
+
+def write_config_batch(
+    path: Path,
+    changes: dict[str, Any],
+    disk_thresholds: dict[str, dict[str, float]] | None = None,
+) -> None:
+    """Atomically apply multiple root keys and/or [disk_thresholds.<drive>] overrides."""
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    lines = text.splitlines(keepends=True)
+    for key, value in changes.items():
+        lines = _set_root_key_in_lines(lines, key, value)
+    if disk_thresholds is not None:
+        for drive, limits in sorted(disk_thresholds.items()):
+            lines = _set_disk_table_in_lines(lines, str(drive).upper(), limits)
+    new_text = "".join(lines)
+    try:
+        parsed = tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"설정 파일이 손상되어 있습니다: {exc}") from None
+    for key, value in changes.items():
+        if parsed.get(key) != value:
+            raise ValueError(f"{key} 치환 결과를 확인할 수 없습니다. {path}를 직접 수정하세요.")
+    if disk_thresholds is not None:
+        parsed_disks = parsed.get("disk_thresholds") if isinstance(parsed.get("disk_thresholds"), dict) else {}
+        for drive, limits in disk_thresholds.items():
+            letter = str(drive).upper()
+            actual = parsed_disks.get(letter) or parsed_disks.get(letter.lower()) or {}
+            if limits:
+                if actual != limits:
+                    raise ValueError(f"disk_thresholds.{letter} 치환 결과를 확인할 수 없습니다.")
+            elif actual:
+                raise ValueError(f"disk_thresholds.{letter} 제거 결과를 확인할 수 없습니다.")
     atomic.write_text(path, new_text, mode=0o644)
 
 

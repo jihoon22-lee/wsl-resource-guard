@@ -215,10 +215,10 @@ class OwnerData:
         numeric = ('int', 'float')
         defaults = Settings()
         group_of = {key: title for title, keys in CONFIG_GROUPS for key in keys}
-        from .config import WEB_EDITABLE_KINDS
+        from .config import DISK_LIMIT_KEYS, is_web_editable
         rules = [
             {'key': key, 'value': getattr(settings, key, None), 'kind': kind,
-             'editable': kind in WEB_EDITABLE_KINDS,
+             'editable': is_web_editable(key),
              # Ranges apply to numeric rules only; a 0 minimum is meaningful.
              'min': low if kind in numeric else None,
              'max': high if kind in numeric else None,
@@ -234,6 +234,8 @@ class OwnerData:
             'groups': [title for title, _ in CONFIG_GROUPS],
             'rules': rules,
             'disk_drives': list(settings.disk_drives),
+            'disk_thresholds': {drive: dict(limits) for drive, limits in settings.disk_thresholds.items()},
+            'disk_limit_keys': {k: list(v) for k, v in DISK_LIMIT_KEYS.items()},
             'wsl_vhd_path': settings.wsl_vhd_path,
             'project_roots': list(settings.project_roots),
             'channels': Notifier(settings).channel_status(),
