@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from datetime import datetime
 import json
 import socket
@@ -43,6 +44,33 @@ def request_control(payload: dict, socket_path: str = SOCKET) -> object:
                 raw = handle.readline(8 * 1024 * 1024)
         result = json.loads(raw)
     except (OSError, ValueError) as exc:
+        raise ServiceUnavailable('서비스 관리자에 연결할 수 없습니다. wrg-service-control.service 상태를 확인하세요.') from exc
+    if not result.get('ok'):
+        code = result.get('code')
+        raise ServiceError(result.get('error', '서비스 관리 실패'),
+                           code=code if isinstance(code, str) and code in ERROR_STATUSES else '')
+    return result['data']
+
+
+async def async_request_control(payload: dict, socket_path: str = SOCKET, timeout: float = 120.0) -> object:
+    """Async Unix-socket client for the ASGI web server so concurrent requests and SSE never block."""
+    async def _exchange() -> bytes:
+        reader, writer = await asyncio.open_unix_connection(socket_path, limit=8 * 1024 * 1024)
+        try:
+            writer.write(json.dumps(payload).encode() + b'\n')
+            await writer.drain()
+            return await reader.readline()
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    try:
+        raw = await asyncio.wait_for(_exchange(), timeout=timeout)
+        result = json.loads(raw)
+    except (OSError, ValueError, asyncio.TimeoutError) as exc:
         raise ServiceUnavailable('서비스 관리자에 연결할 수 없습니다. wrg-service-control.service 상태를 확인하세요.') from exc
     if not result.get('ok'):
         code = result.get('code')

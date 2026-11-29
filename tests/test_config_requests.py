@@ -155,23 +155,23 @@ class ConfigTransportTests(unittest.TestCase):
                     request_control({'op': 'config-change'})
             self.assertEqual(error.exception.code, expected)
 
-    @unittest.skipIf(create_app is None, 'Run uv sync --locked --extra web to test HTTP')
+    @unittest.skipIf(create_app is None, 'Run uv sync --locked --extra web --group dev to test HTTP')
     def test_http_exact_status_and_request_id_contract(self):
+        from starlette.testclient import TestClient
+        from wsl_resource_guard.web_server import _UnixTransportASGI
         control = Mock(return_value={})
         origin = 'https://fixture.example'
         app = create_app({'origin': origin, 'allowed_logins': ['owner@example.com'], 'secret_key': 'fixture'}, control)
-        client = app.test_client()
-        environ = {'gunicorn.socket': SimpleNamespace(family=socket.AF_UNIX)}
+        client = TestClient(_UnixTransportASGI(app), base_url=origin)
         headers = {'Tailscale-User-Login': 'owner@example.com'}
-        token = client.get('/api/bootstrap', base_url=origin, headers=headers, environ_overrides=environ).json['csrf']
+        token = client.get('/api/bootstrap', headers=headers).json()['csrf']
         for code, status in (('config_pending', 409), ('config_not_found', 404), ('config_unavailable', 503)):
             control.side_effect = ServiceError('fixture', code=code)
-            reply = client.get('/api/settings/request?id=0123456789abcdef', base_url=origin,
-                               headers=headers, environ_overrides=environ)
-            self.assertEqual((reply.status_code, reply.json['code']), (status, code))
+            reply = client.get('/api/settings/request?id=0123456789abcdef', headers=headers)
+            self.assertEqual((reply.status_code, reply.json()['code']), (status, code))
             control.assert_called_with({'op': 'config-request', 'id': '0123456789abcdef'})
         control.side_effect = ServiceError('pending', code='config_pending')
-        reply = client.post('/api/settings/change', base_url=origin, environ_overrides=environ,
+        reply = client.post('/api/settings/change',
                             headers={**headers, 'Origin': origin, 'X-CSRF-Token': token},
                             json={'key': 'warning_available_gib', 'value': 6})
         self.assertEqual(reply.status_code, 409)

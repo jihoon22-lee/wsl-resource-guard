@@ -1,9 +1,9 @@
-"""Real Gunicorn transport checks; uses disposable sockets and a fake controller only."""
+"""Real Uvicorn ASGI transport checks; uses disposable sockets and a fake controller only."""
 import http.client
 import json
 import os
-import re
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -19,10 +19,17 @@ IDENTITY = {'Host': 'localhost', 'Tailscale-User-Login': 'owner@example.com'}
 
 def fixture_app():
     from wsl_resource_guard.webapp import create_app
-    return create_app({'origin': ORIGIN, 'allowed_logins': ['owner@example.com'],
-                       'secret_key': 'isolated-transport-fixture'},
-                      control=lambda request: {'fixture': True, 'op': request['op']},
-                      sleep=lambda seconds: time.sleep(.05), stream_seconds=.2)
+    def control(request):
+        if request['op'] == 'logs':
+            return {'text': '2026-11-30T00:00:00Z demo log line', 'containers': [], 'fetched_at': time.time()}
+        return {'fixture': True, 'op': request['op']}
+    return create_app(
+        {'origin': ORIGIN, 'allowed_logins': ['owner@example.com'],
+         'secret_key': 'isolated-transport-fixture'},
+        control=control,
+        sleep=lambda seconds: time.sleep(0.05),
+        stream_seconds=0.25,
+    )
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -32,45 +39,46 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(self.host)
 
 
-class GunicornTransportTests(unittest.TestCase):
+class UvicornTransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory(prefix='wrg-transport-')
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.path = Path(cls.temporary.name)
-        cls.log = (cls.path / 'gunicorn.log').open('w+')
+        cls.log = (cls.path / 'uvicorn.log').open('w+')
         cls.addClassCleanup(cls.log.close)
+        env = dict(os.environ, PYTHONPATH=f"{ROOT}:{ROOT / 'tests'}")
         cls.server = subprocess.Popen([
-            sys.executable, '-m', 'gunicorn', '--no-control-socket', '--workers', '1',
-            '--threads', '4', '--timeout', '10', '--graceful-timeout', '3', '--umask', '0077',
-            '--bind', '127.0.0.1:0', '--bind', f'unix:{cls.path}/http.sock',
-            '--pythonpath', str(ROOT / 'tests'), 'gunicorn_transport:fixture_app()',
-        ], cwd=ROOT, stdout=cls.log, stderr=cls.log,
-            start_new_session=True)
+            sys.executable, '-m', 'wsl_resource_guard.web_server',
+            '--uds', f'{cls.path}/http.sock',
+            '--health-host', '127.0.0.1',
+            '--health-port', '0',
+            '--umask', '0077',
+            '--app', 'uvicorn_transport:fixture_app',
+        ], cwd=ROOT, env=env, stdout=cls.log, stderr=cls.log, start_new_session=True)
         cls.addClassCleanup(cls.stop_server)
         for _ in range(100):
             if cls.server.poll() is not None:
                 cls.log.seek(0)
                 raise RuntimeError(cls.log.read())
-            match = re.search(r'http://127\.0\.0\.1:(\d+)', (cls.path / 'gunicorn.log').read_text())
-            if not match:
-                time.sleep(.05)
+            match = re.search(r'WRG_HEALTH_LISTEN http://127\.0\.0\.1:(\d+)', (cls.path / 'uvicorn.log').read_text())
+            if not match or not (cls.path / 'http.sock').exists():
+                time.sleep(0.05)
                 continue
             cls.port = int(match[1])
-            connection = http.client.HTTPConnection('127.0.0.1', cls.port, timeout=.1)
+            connection = http.client.HTTPConnection('127.0.0.1', cls.port, timeout=0.5)
             try:
-                connection = http.client.HTTPConnection('127.0.0.1', cls.port, timeout=.1)
                 connection.request('GET', '/healthz')
                 response = connection.getresponse()
                 response.read()
-                connection.close()
                 if response.status == 200:
                     return
             except OSError:
-                time.sleep(.05)
+                time.sleep(0.05)
             finally:
                 connection.close()
-        raise RuntimeError('isolated Gunicorn did not become healthy')
+        cls.log.seek(0)
+        raise RuntimeError('isolated Uvicorn did not become healthy:\n' + cls.log.read())
 
     @classmethod
     def stop_server(cls):
@@ -81,9 +89,9 @@ class GunicornTransportTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 os.killpg(cls.server.pid, signal.SIGKILL)
                 cls.server.wait(timeout=3)
-                raise AssertionError('Gunicorn failed graceful shutdown')
+                raise AssertionError('Uvicorn failed graceful shutdown')
         if cls.server.returncode != 0:
-            raise AssertionError(f'Gunicorn exit: {cls.server.returncode}')
+            raise AssertionError(f'Uvicorn exit: {cls.server.returncode}')
 
     def request(self, path, *, unix=True, method='GET', headers=None, body=None):
         connection = (UnixConnection(str(self.path / 'http.sock')) if unix else
@@ -105,22 +113,29 @@ class GunicornTransportTests(unittest.TestCase):
         self.assertEqual(json.loads(payload), {'fixture': True, 'op': 'list'})
         self.assertEqual((self.path / 'http.sock').stat().st_mode & 0o777, 0o700)
 
-    def test_csrf_and_stream_survive_real_server(self):
+    def test_csrf_and_streams_survive_real_server(self):
         status, headers, payload = self.request('/api/bootstrap')
         self.assertEqual(status, 200)
         token = json.loads(payload)['csrf']
-        cookie = headers['Set-Cookie'].split(';', 1)[0]
+        set_cookie = next(v for k, v in headers.items() if k.lower() == 'set-cookie')
+        cookie = set_cookie.split(';', 1)[0]
         post = {**IDENTITY, 'Cookie': cookie, 'Origin': ORIGIN, 'Content-Type': 'application/json'}
         self.assertEqual(self.request('/api/alerts/snooze', method='POST', headers=post,
-                                      body='{"minutes":5}')[0], 403)
+                                      body='{"minutes":60}')[0], 403)
         post['X-CSRF-Token'] = token
         self.assertEqual(self.request('/api/alerts/snooze', method='POST', headers=post,
-                                      body='{"minutes":5}')[0], 200)
+                                      body='{"minutes":60}')[0], 200)
         status, headers, payload = self.request('/api/stream')
         self.assertEqual(status, 200)
-        self.assertIn('text/event-stream', headers['Content-Type'])
+        ct = next(v for k, v in headers.items() if k.lower() == 'content-type')
+        self.assertIn('text/event-stream', ct)
         self.assertIn(b'event: summary', payload)
         self.assertIn(b'"fixture": true', payload)
+
+        status, headers, payload = self.request('/api/services/demo/logs/stream')
+        self.assertEqual(status, 200)
+        self.assertIn(b'event: init', payload)
+        self.assertIn(b'demo log line', payload)
 
     def test_ambiguous_http_framing_is_rejected(self):
         with socket.create_connection(('127.0.0.1', self.port), timeout=5) as connection:

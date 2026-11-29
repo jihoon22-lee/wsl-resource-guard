@@ -86,8 +86,8 @@ def prepare_venv(dest: Path, project: Path, web, environment: Path | None = None
     environment = environment or dest / '.venvs' / uuid.uuid4().hex
     install_environment(environment, project)
     python = str(environment / 'bin/python')
-    run_as(web, python, '-c', 'import flask, gunicorn', cwd='/')
-    run_as(web, str(environment / 'bin/gunicorn'), '--version', cwd='/')
+    run_as(web, python, '-c', 'import starlette, uvicorn', cwd='/')
+    run_as(web, str(environment / 'bin/uvicorn'), '--version', cwd='/')
     return environment
 
 

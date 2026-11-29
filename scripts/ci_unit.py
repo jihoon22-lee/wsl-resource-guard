@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import flask  # noqa: F401
+import starlette  # noqa: F401
+import uvicorn  # noqa: F401
 import cryptography  # noqa: F401
 
 def unprivileged(suite):

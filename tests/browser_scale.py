@@ -79,18 +79,19 @@ def history_input(interval):
                                 shared=root / 'shared')
         controller._owner_read = lambda op, args=None: dispatch(op, args or {}, reader)
         origin = 'https://fixture.example'
+        from starlette.testclient import TestClient
+        from wsl_resource_guard.web_server import _UnixTransportASGI
         app = create_app({'origin': origin, 'allowed_logins': ['owner@example.com'], 'secret_key': 'fixture'},
                          control=lambda request: controller.dispatch(request, uid=1000, web_uid=1000))
-        client = app.test_client()
+        client = TestClient(_UnixTransportASGI(app), base_url=origin)
         timings = []
         for _ in range(2):
             started = time.perf_counter()
-            response = client.get('/api/history?range=14d', base_url=origin,
-                                  headers={'Tailscale-User-Login': 'owner@example.com'},
-                                  environ_overrides={'gunicorn.socket': SimpleNamespace(family=socket.AF_UNIX)})
+            response = client.get('/api/history?range=14d',
+                                  headers={'Tailscale-User-Login': 'owner@example.com'})
             timings.append(round((time.perf_counter() - started) * 1000, 1))
-            assert response.status_code == 200 and response.json[-1]['severity'] == 'critical'
-            assert len(response.data) < MAX_RESULT_BYTES
+            assert response.status_code == 200 and response.json()[-1]['severity'] == 'critical'
+            assert len(response.content) < MAX_RESULT_BYTES
         return rows, {'interval_seconds': interval, 'nominal_records': nominal,
                       'stored_records': written, 'buckets': len(rows), 'bytes': size,
                       'cold_ms': round(cold_ms, 1), 'warm_ms': round(warm_ms, 1),

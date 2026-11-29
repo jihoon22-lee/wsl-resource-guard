@@ -164,10 +164,10 @@ class UvEnvironmentTests(unittest.TestCase):
     def test_unsafe_project_or_lock_is_rejected_before_download(self):
         module = self.module()
         cases = [
-            ('pyproject.toml', lambda s: s+'\n[tool.uv.sources]\nflask = {path = "/untrusted"}\n'),
+            ('pyproject.toml', lambda s: s+'\n[tool.uv.sources]\nstarlette = {path = "/untrusted"}\n'),
             ('pyproject.toml', lambda s: s+'\n[tool.uv.workspace]\nmembers = ["../untrusted"]\n'),
             ('pyproject.toml', lambda s: s+'\n[build-system]\nrequires = ["evil"]\nbuild-backend = "evil"\n'),
-            ('pyproject.toml', lambda s: s.replace('Flask>=3.1,<4', 'Flask @ https://invalid.example/f.whl')),
+            ('pyproject.toml', lambda s: s.replace('starlette>=1.3.1,<2', 'starlette @ https://invalid.example/s.whl')),
             ('pyproject.toml', lambda s: s+'\n[[tool.uv.index]]\nurl = "https://invalid.example"\n'),
             ('uv.lock', lambda s: s.replace('https://pypi.org/simple', 'https://invalid.example/simple')),
             ('uv.lock', lambda s: s.replace('https://files.pythonhosted.org/', 'http://files.pythonhosted.org/')),
