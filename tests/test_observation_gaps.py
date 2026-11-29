@@ -68,11 +68,11 @@ class ObservationGapTests(unittest.TestCase):
                             available_bytes=5*2**30,total_bytes=100*2**30)]
             daemon.save_state(settings.state_path/'state.json',dict(metrics=old.to_dict(),
                 severity='critical',notified_severity='critical',reasons=['C: 디스크 여유'],
-                notified_disk_conditions=['critical.disk.C:'],disk_normal_since={'C:':100}))
+                normal_since=100))
             good=dict(old.disks[0],available_percent=50,available_bytes=50*2**30)
-            _,states=self.run_samples(settings,[metrics(12,timestamp=1000)],disks=[[good]])
-            self.assertEqual(states[0]['disk_normal_since'],{'C:':1000})
-            self.assertIn('critical.disk.C:',states[0]['notified_disk_conditions'])
+            results,states=self.run_samples(settings,[metrics(12,timestamp=1000)],disks=[[good]])
+            self.assertEqual(results[0].severity,'critical')
+            self.assertEqual(states[0]['normal_since'],1000)
 
     def test_changed_interval_uses_new_gap_tolerance(self):
         with tempfile.TemporaryDirectory() as directory:

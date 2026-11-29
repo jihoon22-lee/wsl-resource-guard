@@ -130,7 +130,7 @@ def _pressure_lines(metrics) -> list[str]:
 
 def cmd_status(args: argparse.Namespace) -> int:
     settings = _load_settings(args)
-    metrics, snapshot, evaluation = sample(settings, notify=False, persist=False)
+    metrics, snapshot, evaluation = sample(settings, persist=False)
     if getattr(args, "json", False):
         print(
             json.dumps(
@@ -521,7 +521,7 @@ def cmd_configure_alerts(args: argparse.Namespace) -> int:
 def cmd_test_alert(args: argparse.Namespace) -> int:
     settings = _load_settings(args)
     channels = set(args.channels.split(",")) if args.channels else None
-    metrics, snapshot, evaluation = sample(settings, notify=False, persist=False)
+    metrics, snapshot, evaluation = sample(settings, persist=False)
     message, html_message = _event_reports(metrics, snapshot, evaluation)
     results = Notifier(settings).send(
         _event_title(metrics, "WSL 보고서 테스트"),
@@ -780,7 +780,7 @@ def cmd_weekly_report(args: argparse.Namespace) -> int:
 def cmd_once(args: argparse.Namespace) -> int:
     settings = _load_settings(args)
     with state_writer_lock(settings.state_path):
-        sample(settings, notify=args.notify)
+        sample(settings, incident_mode=True)
     return 0
 
 
@@ -793,8 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="run the monitoring daemon")
     run_parser.set_defaults(func=lambda args: (run_forever(load_daemon_settings(_config_path(args))) or 0))
 
-    once_parser = subparsers.add_parser("once", help="take one sample")
-    once_parser.add_argument("--notify", action="store_true")
+    once_parser = subparsers.add_parser("once", help="take one sample and persist state")
     once_parser.set_defaults(func=cmd_once)
 
     status_parser = subparsers.add_parser("status", help="show current health")

@@ -234,7 +234,12 @@ class IncidentTests(unittest.TestCase):
         row = down['incidents'][0]
         self.assertEqual((row['severity'], row['revision']), ('warning', 1))
         self.assertEqual(row['transitions'][-1]['severity'], 'warning')
-        up = self.update(down, [condition('critical.available_ram', 'critical')], 1030)
+        # N10: flapping back to critical within critical_reminder_seconds keeps revision.
+        flap = self.update(down, [condition('critical.available_ram', 'critical')], 1030)
+        self.assertEqual((flap['incidents'][0]['severity'], flap['incidents'][0]['revision']), ('critical', 1))
+        # After critical_reminder_seconds, re-escalation bumps revision.
+        down_later = self.update(flap, [condition('warning.available_ram')], 1000 + self.settings.critical_reminder_seconds)
+        up = self.update(down_later, [condition('critical.available_ram', 'critical')], 1015 + self.settings.critical_reminder_seconds)
         self.assertEqual(up['incidents'][0]['revision'], 2)
 
     def test_lower_severity_recurrence_preserves_the_original_revision(self):
@@ -780,7 +785,8 @@ class DeliveryTests(unittest.TestCase):
                 with (patch.object(daemon, 'build_snapshot', return_value=fixture()),
                       patch.object(daemon, 'read_disks', return_value=[]),
                       patch.object(daemon, 'read_host_snapshot', return_value={})):
-                    for now, available in ((1000, 1), (1015, 3), (1030, 3), (1045, 3), (1060, 1)):
+                    for now, available in ((1000, 1), (1015, 3), (1030, 3), (1045, 3),
+                                           (1000 + self.settings.critical_reminder_seconds + 15, 1)):
                         self.now = now
                         with patch.object(daemon, 'read_system_metrics', return_value=metrics(now, available)):
                             daemon.sample(self.settings, incident_mode=True, shared_dir=self.shared)

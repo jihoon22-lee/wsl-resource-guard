@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 from datetime import datetime
 
 from . import atomic
@@ -207,6 +208,8 @@ def _unobserved(row: dict, metrics) -> bool:
     key = row['key']
     if 'psi' in key:
         return metrics.psi_some_avg60 is None or metrics.psi_full_avg60 is None
+    if key.startswith('host_unobservable'):
+        return False  # Resolved directly when Windows host status returns to 'ok'.
     if key.startswith('host_'):
         host = metrics.host if isinstance(getattr(metrics, 'host', None), dict) else {}
         if host.get('status') != 'ok' or type(host.get('observed_at')) not in (int, float):
@@ -299,7 +302,7 @@ def _observation_clock(row: dict, metrics, now: float) -> float:
     Re-reading one good value for half an hour is one observation, not thirty
     minutes of quiet.
     """
-    if row['key'].startswith('host_'):
+    if row['key'].startswith('host_') and not row['key'].startswith('host_unobservable'):
         observed = (metrics.host if isinstance(getattr(metrics, 'host', None), dict) else {}).get('observed_at')
         if _plain_number(observed) and observed <= now:
             return float(observed)
@@ -428,12 +431,20 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
         targets = _targets(condition, snapshot)
         # The top-session target list is refreshed in place; only a new or
         # escalated incident is a new revision that may re-alert or end a defer.
+        # N10: suppress immediate re-alerting when flapping back to critical
+        # inside critical_reminder_seconds of the previous critical alert.
         severity_changed = row['severity'] != condition['severity']
         ranks = {'warning': 1, 'critical': 2}
-        new_revision = (row['revision'] == 0
-                        or ranks.get(condition['severity'], 0) > ranks.get(row['severity'], 0))
+        escalated = ranks.get(condition['severity'], 0) > ranks.get(row['severity'], 0)
+        last_crit = row.get('last_critical_at')
+        recent_crit = (condition['severity'] == 'critical'
+                       and _plain_number(last_crit)
+                       and 0 <= now - float(last_crit) < settings.critical_reminder_seconds)
+        new_revision = row['revision'] == 0 or (escalated and not recent_crit)
         if new_revision:
             row['revision'] += 1
+        if condition['severity'] == 'critical' and (new_revision or not _plain_number(last_crit)):
+            row['last_critical_at'] = now
         if not recurred and (new_revision or severity_changed or row['state'] == 'unknown'):
             row['transitions'] = (row.get('transitions', []) + [{'at': now, 'state': 'active',
                                     'severity': condition['severity']}])[-16:]
@@ -447,7 +458,8 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
         benign_memory = (not pressure and metrics.psi_some_avg60 is not None
                          and (condition['key'].endswith('mcp_total') or '.session.' in condition['key']))
         on_disk = '.disk.' in condition['key']
-        on_host = '.host_' in condition['key']
+        on_host_unobs = condition['key'].endswith('host_unobservable')
+        on_host = '.host_' in condition['key'] and not on_host_unobs
         vhd = _vhd_share(_disk_row(condition, metrics), metrics) if on_disk else None
         row.update(state='active', severity=condition['severity'], reason=condition['reason'],
                    observed_at=now, normal_since=None, targets=targets,
@@ -457,9 +469,10 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
                              'psi_some_avg60': metrics.psi_some_avg60,
                              'swap_out_mib_per_minute': metrics.swap_out_mib_per_minute,
                              **({'vhd': vhd} if vhd else {}),
-                             **({'host': _host_evidence(metrics)} if on_host else {})},
+                             **({'host': _host_evidence(metrics)} if on_host or on_host_unobs else {})},
                    stale=_unobserved({'key': key}, metrics),
-                   guidance=(_disk_guidance(vhd) if on_disk else _host_guidance(metrics) if on_host else '현재 측정에서는 가용 RAM과 PSI가 압박 기준 안에 있습니다. 작업을 사용 중이면 유지하며 추이를 확인하세요.' if benign_memory else
+                   guidance=('Windows 호스트 상태를 일정 시간 이상 읽지 못했습니다. Windows 동반 에이전트 또는 WSL interop 상태를 확인하세요.' if on_host_unobs else
+                             _disk_guidance(vhd) if on_disk else _host_guidance(metrics) if on_host else '현재 측정에서는 가용 RAM과 PSI가 압박 기준 안에 있습니다. 작업을 사용 중이면 유지하며 추이를 확인하세요.' if benign_memory else
                              '자원 압박이 관측됐습니다. 저장할 작업과 주요 점유 대상을 확인하세요.' if pressure else
                              '자원 기준을 넘었습니다. 점유량만으로 작업 중단이나 누수를 단정하지 않습니다.'))
     for condition in pending or []:
@@ -551,7 +564,10 @@ def incident_message(row: dict, origin: str) -> tuple[str, str, str]:
     closed = '감시 종료' if unconfirmed else '회복 확인' if row['state'] == 'resolved' else ''
     label = closed or ('자원 압박' if row.get('priority') == 'pressure' else '점유 상태 확인')
     names = list(dict.fromkeys(t.get('provider', '') for t in row.get('targets', [])))
-    if str(row.get('key', '')).startswith('host_'):
+    if str(row.get('key', '')).startswith('host_unobservable'):
+        label = closed or 'Windows 호스트 관측 불가'
+        names = ['호스트']
+    elif str(row.get('key', '')).startswith('host_'):
         label = closed or 'Windows 메모리 부족'
         names = ['호스트']
     if str(row.get('key', '')).startswith('disk.'):
@@ -579,3 +595,25 @@ def incident_message(row: dict, origin: str) -> tuple[str, str, str]:
     link = f'<p><a href="{html.escape(url, quote=True)}">원인과 영향 확인</a></p>' if url else ''
     rich = '<html><body><h2>' + html.escape(title) + '</h2><p>' + html.escape(body).replace('\n', '<br>') + '</p>' + link + '</body></html>'
     return title, plain, rich
+
+
+def incidents_reason_summary_7d(incidents: list[dict], now: float | None = None) -> list[dict]:
+    """7-day per-cause summary derived directly from unified Incidents."""
+    from .history import reason_label
+    current = time.time() if now is None else now
+    cutoff = current - 7 * 86400
+    counts: dict[str, int] = {}
+    seconds: dict[str, float] = {}
+    for row in incidents:
+        opened = row.get('opened_at')
+        if not _plain_number(opened) or float(opened) < cutoff:
+            continue
+        end = row.get('resolved_at') if row.get('state') == 'resolved' else current
+        duration = max(0.0, float(end) - float(opened)) if _plain_number(end) else 0.0
+        label = reason_label(row.get('reason') or row.get('initial_reason') or '')
+        if not label:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+        seconds[label] = seconds.get(label, 0.0) + duration
+    return [{'label': label, 'episodes': count, 'total_seconds': seconds[label]}
+            for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], -seconds[kv[0]], kv[0]))]

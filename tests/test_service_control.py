@@ -318,7 +318,7 @@ class ControllerTests(unittest.TestCase):
     def test_web_can_snooze_through_dispatch_and_it_is_audited(self):
         self.controller.shared = Path(self.temp.name) / 'shared'
         self.controller.dispatch({'op': 'snooze', 'minutes': 240, 'actor': 'web'}, uid=999, web_uid=999)
-        record = json.loads((self.path.parent / 'audit.jsonl').read_text().splitlines()[-1])
+        record = self.controller.dispatch({'op': 'audit'}, uid=999, web_uid=999)[-1]
         self.assertEqual((record['op'], record['detail']), ('snooze', {'minutes': 240}))
 
     def test_push_subscriptions_are_validated_and_capped(self):
@@ -369,7 +369,7 @@ class ControllerTests(unittest.TestCase):
                           return_value={'message': 'ok', 'killed': [111], 'skipped': [222]}):
             self.controller.dispatch({'op': 'kill-stale', 'pids': [111, 222], 'confirmed': True},
                                      uid=1000, web_uid=999)
-        record = json.loads((self.path.parent / 'audit.jsonl').read_text().splitlines()[-1])
+        record = self.controller.dispatch({'op': 'audit'}, uid=1000, web_uid=999)[-1]
         self.assertEqual(record['detail'], {'pids': [111, 222], 'killed': [111]})
 
     def test_kill_stale_preserves_identity_and_rechecks_activity(self):
@@ -601,15 +601,17 @@ class ControllerTests(unittest.TestCase):
                 with self.assertRaises(ControlError):
                     self.controller.act('compose-demo', action, confirmed=True)
 
-    def test_audit_log_rotates_over_512kib(self):
-        audit_path = Path(self.temp.name) / 'audit.jsonl'
-        audit_path.write_text(''.join(json.dumps({'n': i, 'pad': 'x' * 900}) + '\n' for i in range(600)))
-        self.assertGreater(audit_path.stat().st_size, 512 * 1024)
-        self.controller.audit({'op': 'action', 'id': 'x', 'action': 'stop'}, uid=1)
-        kept = audit_path.read_text().splitlines()
-        self.assertEqual(len(kept), 201)
-        self.assertEqual(json.loads(kept[0])['n'], 400)
-        self.assertEqual(json.loads(kept[-1])['op'], 'action')
+    def test_audit_log_stores_in_sqlite_and_bounds_rows(self):
+        from wsl_resource_guard.storage import ControllerDB
+        db = ControllerDB(Path(self.temp.name))
+        for i in range(60):
+            db.append_audit({'time': f'2026-06-15T00:00:{i:02d}+00:00', 'uid': 1, 'actor': 'a',
+                             'op': 'action', 'id': f's{i}', 'action': 'stop', 'ok': True, 'error': ''},
+                            keep_rows=50)
+        kept = db.query_audit(100)
+        self.assertEqual(len(kept), 50)
+        self.assertEqual(kept[0]['id'], 's10')
+        self.assertEqual(kept[-1]['id'], 's59')
 
     def test_monitor_summary_and_incidents_share_the_sampling_freshness_limit(self):
         from dataclasses import asdict
@@ -965,7 +967,7 @@ class ControllerTests(unittest.TestCase):
     def test_kill_dispatch_requires_confirmation(self):
         with self.assertRaisesRegex(ControlError, '확인'):
             self.controller.dispatch({'op': 'kill', 'pid': 100}, uid=1, web_uid=999)
-        audit = json.loads((Path(self.temp.name) / 'audit.jsonl').read_text().splitlines()[-1])
+        audit = self.controller.dispatch({'op': 'audit'}, uid=1, web_uid=999)[-1]
         self.assertEqual(audit['op'], 'kill')
         self.assertFalse(audit['ok'])
         with patch('wsl_resource_guard.config.Settings.load', return_value=self._kill_settings()):
@@ -974,8 +976,8 @@ class ControllerTests(unittest.TestCase):
                     result = self.controller.dispatch(
                         {'op': 'kill', 'pid': 100, 'confirmed': True}, uid=1000, web_uid=999)
         self.assertIn('SIGTERM', result['message'])
-        audit = json.loads((Path(self.temp.name) / 'audit.jsonl').read_text().splitlines()[-1])
-        self.assertEqual((audit['op'], audit['id'], audit['ok']), ('kill', 100, True))
+        audit = self.controller.dispatch({'op': 'audit'}, uid=1000, web_uid=999)[-1]
+        self.assertEqual((audit['op'], audit['id'], audit['ok']), ('kill', '100', True))
 
     def test_service_memory_records_samples_and_rotates(self):
         self.controller.snapshot = Mock(return_value={'services': [
@@ -983,17 +985,11 @@ class ControllerTests(unittest.TestCase):
             dict(self.entry, id='systemd-x', memory_bytes=None),
         ]})
         self.controller.record_service_memory()
-        day = datetime.now().astimezone().strftime('%Y-%m-%d')
-        path = Path(self.temp.name) / f'service-memory-{day}.jsonl'
-        self.assertTrue(path.exists())
-        record = json.loads(path.read_text().splitlines()[-1])
-        self.assertEqual(record['services'], {'compose-demo': 1024 * 1024 * 512})
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        # 오래된 파일 회전
-        old = Path(self.temp.name) / 'service-memory-2000-01-01.jsonl'
-        old.write_text('{"timestamp":1,"services":{}}\n')
-        self.controller.record_service_memory()
-        self.assertFalse(old.exists())
+        db_path = Path(self.temp.name) / 'controller.db'
+        self.assertTrue(db_path.is_file())
+        self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+        rows = self.controller.service_memory_history()
+        self.assertEqual(rows[-1]['services'], {'compose-demo': 1024 * 1024 * 512})
 
     def test_service_memory_skips_when_nothing_measured(self):
         self.controller.snapshot = Mock(return_value={'services': [

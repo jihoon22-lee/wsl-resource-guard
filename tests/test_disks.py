@@ -398,69 +398,56 @@ class DiskAlertTests(unittest.TestCase):
         self.assertEqual(result.severity,'critical')
         self.assertIn('마지막 확인값',result.reasons[0])
 
-    def test_real_alert_pipeline_reminders_escalation_and_recovery(self):
+    def test_disk_incident_pipeline_escalation_and_recovery(self):
+        from wsl_resource_guard.incidents import read_store
         with tempfile.TemporaryDirectory() as directory:
-            settings=Settings(state_dir=directory)
-            with patch('wsl_resource_guard.daemon.read_system_metrics') as read_metrics,patch('wsl_resource_guard.daemon.read_disks') as read_disk:
-                with patch('wsl_resource_guard.daemon.build_snapshot',return_value=snapshot()),patch('wsl_resource_guard.daemon.Notifier') as notifier:
-                    notifier.return_value.send.return_value=[NotificationResult('gmail',True,'test transport')]
-                    def run(t,free,expected,count):
-                        read_metrics.return_value=metrics(8,timestamp=t)
-                        read_disk.return_value=[disk(free)]
-                        self.assertEqual(sample(settings,notify=True)[2].severity,expected)
-                        self.assertEqual(notifier.return_value.send.call_count,count)
-                    run(100,15,'warning',1)
-                    run(115,14,'warning',1)
-                    run(120,9,'critical',2)
-                    run(130,25,'critical',2)
-                    for timestamp in range(145,249,15):
-                        run(timestamp,25,'critical',2)
-                    run(249,25,'critical',2)
-                    run(250,25,'normal',3)
-                    self.assertEqual(notifier.return_value.send.call_args.args[2],'recovery')
-                    text,html=notifier.return_value.send.call_args.args[1],notifier.return_value.send.call_args.kwargs['html_message']
-                    self.assertIn('디스크',text)
-                    self.assertIn('디스크',html)
+            settings = Settings(state_dir=directory)
+            with patch('wsl_resource_guard.daemon.read_system_metrics') as read_metrics, \
+                 patch('wsl_resource_guard.daemon.read_disks') as read_disk, \
+                 patch('wsl_resource_guard.daemon.build_snapshot', return_value=snapshot()):
+                def run(t, free, expected):
+                    read_metrics.return_value = metrics(8, timestamp=t)
+                    read_disk.return_value = [disk(free)]
+                    self.assertEqual(sample(settings, incident_mode=True)[2].severity, expected)
+                run(100, 15, 'warning')
+                run(115, 14, 'warning')
+                run(120, 9, 'critical')
+                rows = read_store(Path(directory) / 'incidents.json')['incidents']
+                self.assertEqual(len(rows), 1)
+                self.assertEqual((rows[0]['severity'], rows[0]['revision']), ('critical', 2))
+                for timestamp in range(130, 250, 15):
+                    run(timestamp, 25, 'critical')
+                run(250, 25, 'normal')
+                rows = read_store(Path(directory) / 'incidents.json')['incidents']
+                self.assertEqual(rows[0]['state'], 'resolved')
 
-    def test_new_drive_alerts_during_existing_critical(self):
+    def test_new_drive_opens_distinct_incident_during_existing_critical(self):
+        from wsl_resource_guard.incidents import read_store
         with tempfile.TemporaryDirectory() as directory:
-            settings=Settings(state_dir=directory)
-            with patch('wsl_resource_guard.daemon.read_system_metrics') as read_metrics,patch('wsl_resource_guard.daemon.read_disks') as read_disk:
-                with patch('wsl_resource_guard.daemon.build_snapshot',return_value=snapshot()),patch('wsl_resource_guard.daemon.Notifier') as notifier:
-                    notifier.return_value.send.return_value=[]
-                    read_metrics.return_value=metrics(8,timestamp=100);read_disk.return_value=[disk(9)]
-                    sample(settings,notify=True)
-                    read_metrics.return_value=metrics(8,timestamp=105);read_disk.return_value=[disk(8),disk(9,'D:')]
-                    sample(settings,notify=True)
-                    self.assertEqual(notifier.return_value.send.call_count,2)
-                    read_metrics.return_value=metrics(8,timestamp=110)
-                    sample(settings,notify=True)
-                    self.assertEqual(notifier.return_value.send.call_count,2)
+            settings = Settings(state_dir=directory)
+            with patch('wsl_resource_guard.daemon.read_system_metrics') as read_metrics, \
+                 patch('wsl_resource_guard.daemon.read_disks') as read_disk, \
+                 patch('wsl_resource_guard.daemon.build_snapshot', return_value=snapshot()):
+                read_metrics.return_value = metrics(8, timestamp=100)
+                read_disk.return_value = [disk(9)]
+                sample(settings, incident_mode=True)
+                read_metrics.return_value = metrics(8, timestamp=105)
+                read_disk.return_value = [disk(8), disk(9, 'D:')]
+                sample(settings, incident_mode=True)
+                rows = read_store(Path(directory) / 'incidents.json')['incidents']
+                self.assertEqual({r['key'] for r in rows}, {'disk.C::host', 'disk.D::host'})
 
     def test_history_is_private_and_preserves_existing_files(self):
+        from wsl_resource_guard.disks import daily_disk_records
         with tempfile.TemporaryDirectory() as directory:
-            path=Path(directory)
-            (path/'disk-history-2000-01-01.jsonl').write_text('old')
-            (path/'history-2000-01-01.jsonl').write_text('memory history')
-            m=metrics(8,timestamp=datetime(2026,9,8,10).astimezone().timestamp());m.disks=[disk(15)]
-            append_disk_history(path,m,14)
-            file=path/'disk-history-2026-09-08.jsonl'
-            self.assertEqual(json.loads(file.read_text())['disks'][0]['available_percent'],15)
-            self.assertEqual(file.stat().st_mode & 0o777,0o600)
-            self.assertFalse((path/'disk-history-2000-01-01.jsonl').exists())
-            self.assertTrue((path/'history-2000-01-01.jsonl').exists())
-
-    def test_threshold_oscillation_does_not_spam_alerts(self):
-        with tempfile.TemporaryDirectory() as directory:
-            settings=Settings(state_dir=directory)
-            with patch('wsl_resource_guard.daemon.read_system_metrics') as read_metrics,patch('wsl_resource_guard.daemon.read_disks') as read_disk:
-                with patch('wsl_resource_guard.daemon.build_snapshot',return_value=snapshot()),patch('wsl_resource_guard.daemon.Notifier') as notifier:
-                    notifier.return_value.send.return_value=[]
-                    observations = [(100,19,1),(110,21,1),(120,19,1),(140,21,1)]
-                    observations += [(t,21,1) for t in range(155,260,15)]
-                    observations += [(260,21,2),(270,19,3)]
-                    for timestamp,free,count in observations:
-                        read_metrics.return_value=metrics(8,timestamp=timestamp)
-                        read_disk.return_value=[disk(free)]
-                        sample(settings,notify=True)
-                        self.assertEqual(notifier.return_value.send.call_count,count)
+            path = Path(directory)
+            (path / 'history-2000-01-01.jsonl').write_text('memory history')
+            m = metrics(8, timestamp=datetime(2026, 9, 8, 10).astimezone().timestamp())
+            m.disks = [disk(15)]
+            append_disk_history(path, m, 14)
+            db_path = path / 'history.db'
+            self.assertTrue(db_path.is_file())
+            self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+            records = daily_disk_records(path, 14)
+            self.assertEqual(records[-1]['disks'][0]['available_percent'], 15)
+            self.assertTrue((path / 'history-2000-01-01.jsonl').exists())

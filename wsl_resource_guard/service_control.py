@@ -232,6 +232,31 @@ class Controller:
         self.launch_runtime = LAUNCH_RUNTIME
         self.linger_dir = LINGER_DIR
         self._launcher_checks: dict[str, tuple[float, str]] = {}
+        self._worker_lock = threading.Lock()
+        self._owner_worker = None
+        self._owner_worker_uid: int | None = None
+
+    def close(self) -> None:
+        with self._worker_lock:
+            if self._owner_worker is not None:
+                self._owner_worker.close()
+                self._owner_worker = None
+                self._owner_worker_uid = None
+
+    def _wake_guard(self) -> None:
+        """Send SIGHUP to the verified running Guard process so config changes apply immediately."""
+        try:
+            state = self._owner_context().get('state') or {}
+            pid = state.get('writer_pid')
+            ticks = state.get('writer_start_ticks')
+            if type(pid) is not int or pid <= 1 or type(ticks) is not int:
+                return
+            from .processes import process_start_ticks
+            if process_start_ticks(pid) != ticks:
+                return
+            os.kill(pid, signal.SIGHUP)
+        except (OSError, ControlError, ValueError):
+            pass
 
     def write_shared(self, name: str, value: object) -> None:
         """0640 root:<owner group> file the guard daemon can read."""
@@ -291,8 +316,9 @@ class Controller:
                    'actor': actor[:160], 'requested_at': time.time(),
                    'interval_seconds': settings.interval_seconds}
         self.write_shared('config-request.json', request)
+        self._wake_guard()
         return {'message': f'{key} = {typed!r} 변경을 요청했습니다. '
-                           f'Guard의 다음 측정에서 적용합니다 (수집 주기 {settings.interval_seconds}초).',
+                           f'Guard에 즉시 반영 신호를 보냈습니다 (최대 {settings.interval_seconds}초).',
                 'id': request['id'], 'interval_seconds': settings.interval_seconds}
 
     def _read_config_request(self) -> dict:
@@ -1219,34 +1245,20 @@ class Controller:
                 'snooze_until': self.snooze_until()}
 
     def record_service_memory(self, retention_days: int = 14) -> None:
-        """Append one per-service memory sample to today's jsonl; rotate old files."""
+        """Append one per-service memory sample to ControllerDB (SQLite WAL)."""
         rows = self.snapshot()['services']
         values = {row['id']: row['memory_bytes'] for row in rows
                   if row.get('memory_bytes') is not None}
         if not values:
             return
-        stamp = time.time()
-        sampled_at = datetime.fromtimestamp(stamp).astimezone()
-        directory = self.registry.parent
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f'service-memory-{sampled_at:%Y-%m-%d}.jsonl'
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'a') as handle:
-            handle.write(json.dumps({'timestamp': stamp, 'services': values},
-                                    ensure_ascii=False, separators=(',', ':')) + '\n')
-        cutoff = sampled_at.date() - timedelta(days=retention_days)
-        for candidate in directory.glob('service-memory-*.jsonl'):
-            try:
-                day = datetime.strptime(candidate.stem.removeprefix('service-memory-'),
-                                        '%Y-%m-%d').date()
-            except ValueError:
-                continue
-            if day < cutoff:
-                candidate.unlink(missing_ok=True)
+        from .storage import ControllerDB
+        ControllerDB(self.registry.parent).append_service_memory(time.time(), values, retention_days)
 
     def service_memory_history(self, limit: int = 1440) -> list:
         """Chronological per-service memory samples (default: last ~24h at 1/min)."""
+        from .storage import ControllerDB
+        if ControllerDB.exists(self.registry.parent):
+            return ControllerDB(self.registry.parent).query_service_memory(limit)
         records = []
         for path in sorted(self.registry.parent.glob('service-memory-*.jsonl'), reverse=True):
             for line in reversed(tail_lines(path, limit - len(records))):
@@ -1454,10 +1466,17 @@ class Controller:
             return result
 
     def _owner_read(self, operation: str, args: dict | None = None):
-        from .owner_worker import call_owner
+        from .owner_worker import ResidentOwnerWorker
         owner = pwd.getpwnam(self.load()['owner'])
+        with self._worker_lock:
+            if self._owner_worker is None or self._owner_worker_uid != owner.pw_uid:
+                if self._owner_worker is not None:
+                    self._owner_worker.close()
+                self._owner_worker = ResidentOwnerWorker(owner)
+                self._owner_worker_uid = owner.pw_uid
+            worker = self._owner_worker
         try:
-            return call_owner(owner, operation, args)
+            return worker.call(operation, args)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ControlError(f'소유자 데이터 읽기 실패: {type(exc).__name__}') from None
 
@@ -1526,6 +1545,8 @@ class Controller:
                 raise ControlError('경보 기록이 없거나 보관 기간이 지났습니다. 다른 대상에 연결하지 않습니다.', code='incident_not_found')
             return {'incident': row, 'stale': store['stale'], 'updated_at': observed,
                     'delivery_unavailable': store.get('delivery_unavailable', False)}
+        from .incidents import incidents_reason_summary_7d
+        store['reasons_7d'] = incidents_reason_summary_7d(store['incidents'])
         return store
 
     def incident_decision(self, identifier, choice, minutes, actor):
@@ -1656,11 +1677,8 @@ class Controller:
             detail['choice'] = request.get('choice')
         if detail:
             record['detail'] = json.loads(json.dumps(detail, default=str))
-        path = self.registry.parent / 'audit.jsonl'
-        rotate_lines(path, 512 * 1024, 200)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, 'a') as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + '\n')
+        from .storage import ControllerDB
+        ControllerDB(self.registry.parent).append_audit(record)
 
     def dispatch(self, request: dict, uid: int, web_uid: int) -> object:
         if not isinstance(request, dict):
@@ -1713,6 +1731,9 @@ class Controller:
         if op == 'push-status':
             return self.push_status(request.get('subscription'))
         if op == 'audit':
+            from .storage import ControllerDB
+            if ControllerDB.exists(self.registry.parent):
+                return ControllerDB(self.registry.parent).query_audit(100)
             records = []
             for line in tail_lines(self.registry.parent / 'audit.jsonl', 50):
                 try:
@@ -1844,6 +1865,7 @@ def main() -> int:
                 server.serve_forever()
             finally:
                 sampler_stop.set()
+                controller.close()
     return 0
 
 

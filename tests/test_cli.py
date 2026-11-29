@@ -33,7 +33,7 @@ class ReadOnlyCommandTests(unittest.TestCase):
             ):
                 notifier.return_value.channel_status.return_value = {}
                 self.assertEqual(cli.cmd_status(args), 0)
-            sampled.assert_called_once_with(settings, notify=False, persist=False)
+            sampled.assert_called_once_with(settings, persist=False)
 
     def test_test_alert_reads_without_persisting(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -52,7 +52,7 @@ class ReadOnlyCommandTests(unittest.TestCase):
                     NotificationResult("toast", True, "ok")
                 ]
                 self.assertEqual(cli.cmd_test_alert(args), 0)
-            sampled.assert_called_once_with(settings, notify=False, persist=False)
+            sampled.assert_called_once_with(settings, persist=False)
 
 
 
