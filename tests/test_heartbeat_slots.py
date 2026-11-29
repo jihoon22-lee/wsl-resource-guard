@@ -39,7 +39,7 @@ class HeartbeatSlotTests(unittest.TestCase):
             self.assertIn('last email attempt',out.getvalue())
             self.assertIn('last email sent    확인된 성공 기록 없음',out.getvalue())
 
-    def test_future_slot_warns_and_is_replaced_without_claiming_skipped_delivery(self):
+    def test_future_slot_warns_in_observations(self):
         with tempfile.TemporaryDirectory() as directory:
             settings=Settings(state_dir=directory,disk_drives=[],email_heartbeat_enabled=True)
             now=datetime(2026,10,6,1,1).timestamp()
@@ -47,17 +47,9 @@ class HeartbeatSlotTests(unittest.TestCase):
             with (patch.object(daemon,'read_system_metrics',return_value=metrics(12,timestamp=now)),
                   patch.object(daemon,'read_disks',return_value=[]),
                   patch.object(daemon, 'read_host_snapshot', return_value={}),
-                  patch.object(daemon,'build_snapshot',return_value=snapshot()),
-                  patch.object(daemon,'_event_reports',return_value=('fixture','fixture')),
-                  patch.object(daemon,'Notifier') as notifier):
-                notifier.return_value.send.return_value=[NotificationResult('gmail',False,'not configured',skipped=True)]
-                _,_,evaluation=daemon.sample(settings,notify=True)
-                daemon.sample(settings,notify=True)
+                  patch.object(daemon,'build_snapshot',return_value=snapshot())):
+                _,_,evaluation=daemon.sample(settings)
             self.assertTrue(any('미래 heartbeat' in text for text in evaluation.observations))
-            self.assertEqual(notifier.return_value.send.call_count,1)
-            state=daemon.load_state(settings.state_path/'state.json')
-            self.assertEqual(state['last_email_status'],0)
-            self.assertEqual(state['last_email_success'],0)
 
     def test_all_supported_sampling_cadences_catch_each_due_hour_once(self):
         settings=Settings(email_heartbeat_enabled=True,email_heartbeat_minute=0)
@@ -107,43 +99,3 @@ class HeartbeatSlotTests(unittest.TestCase):
             if original is None: os.environ.pop('TZ',None)
             else: os.environ['TZ']=original
             time.tzset()
-
-    def test_sample_persists_attempt_separately_from_success_without_retry_burst(self):
-        with tempfile.TemporaryDirectory() as directory:
-            settings=Settings(state_dir=directory,disk_drives=[],email_heartbeat_enabled=True)
-            base=datetime(2026,10,6,1,1).timestamp()
-            readings=[metrics(12,timestamp=t) for t in (base,base+15,base+3600)]
-            states=[]
-            with (patch.object(daemon,'read_system_metrics',side_effect=readings),
-                  patch.object(daemon,'read_disks',return_value=[]),
-                  patch.object(daemon, 'read_host_snapshot', return_value={}),
-                  patch.object(daemon,'build_snapshot',return_value=snapshot()),
-                  patch.object(daemon,'_event_reports',return_value=('fixture','<body>fixture</body>')),
-                  patch.object(daemon,'Notifier') as notifier):
-                notifier.return_value.send.side_effect=[
-                    [NotificationResult('gmail',False,'fixture failure')],
-                    [NotificationResult('gmail',True,'sent')]]
-                for _ in readings:
-                    daemon.sample(settings,notify=True)
-                    states.append(daemon.load_state(settings.state_path/'state.json'))
-            self.assertEqual(notifier.return_value.send.call_count,2)
-            self.assertEqual(states[0]['last_email_status'],base)
-            self.assertEqual(states[0]['last_email_success'],0)
-            self.assertEqual(states[1]['last_email_hour_slot'],states[0]['last_email_hour_slot'])
-            self.assertEqual(states[2]['last_email_success'],base+3600)
-
-    def test_overdue_heartbeat_coalesces_with_gmail_alert_in_same_sample(self):
-        with tempfile.TemporaryDirectory() as directory:
-            settings=Settings(state_dir=directory,disk_drives=[],email_heartbeat_enabled=True)
-            now=datetime(2026,10,6,1,1).timestamp()
-            with (patch.object(daemon,'read_system_metrics',return_value=metrics(1,timestamp=now)),
-                  patch.object(daemon,'read_disks',return_value=[]),
-                  patch.object(daemon, 'read_host_snapshot', return_value={}),
-                  patch.object(daemon,'build_snapshot',return_value=snapshot()),
-                  patch.object(daemon,'_event_reports',return_value=('fixture','fixture')),
-                  patch.object(daemon,'Notifier') as notifier):
-                notifier.return_value.send.return_value=[NotificationResult('gmail',True,'sent')]
-                daemon.sample(settings,notify=True)
-            self.assertEqual(notifier.return_value.send.call_count,1)
-            state=daemon.load_state(settings.state_path/'state.json')
-            self.assertEqual(state['last_email_hour_slot'],daemon.email_heartbeat_slot(now,settings))

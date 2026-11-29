@@ -218,7 +218,10 @@ def _last_lines(path: Path, count: int, max_bytes: int = 65536) -> list[str]:
 
 
 def daily_disk_records(state_path: Path, days: int) -> list[dict]:
-    """Last usable record of each retained disk-history file, oldest first."""
+    """Last usable record of each retained day from SQLite (or legacy disk-history JSONL)."""
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        return OwnerHistoryDB(state_path).query_daily_disks(days)
     records = []
     for path in sorted(state_path.glob('disk-history-*.jsonl'))[-max(days, 1):]:
         for line in reversed(_last_lines(path, 2)):
@@ -236,6 +239,9 @@ def daily_disk_records(state_path: Path, days: int) -> list[dict]:
 def recent_disk_records(state_path: Path, hours: float = 6) -> list[dict]:
     """Hourly disk records from the last `hours`, oldest first."""
     cutoff = time.time() - hours * 3600
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        return OwnerHistoryDB(state_path).query_recent_disks(cutoff)
     cutoff_day = datetime.fromtimestamp(cutoff).date()
     records = []
     for path in sorted(state_path.glob('disk-history-*.jsonl')):

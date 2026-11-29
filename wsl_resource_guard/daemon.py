@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import threading
 import time
 
 from . import atomic
@@ -97,34 +98,63 @@ def oom_kill_victims(since: float) -> list[str]:
     return victims
 
 
-def _host_conditions(metrics: SystemMetrics, settings: Settings, observations: list[str]) -> list[AlertCondition]:
+HOST_UNOBSERVABLE_ALERT_SECONDS = 600
+
+
+def _host_conditions(
+    metrics: SystemMetrics,
+    settings: Settings,
+    observations: list[str],
+    *,
+    previous_critical: set[str] | None = None,
+    host_unobservable_since: float = 0.0,
+) -> list[AlertCondition]:
     """Windows running short of memory or commit, from the last host observation.
 
     Like the drives, a value that could not be refreshed keeps its alert and is
     marked as not current; a value that was never observed alerts nothing.
+    N10: applies critical hysteresis when a critical condition is already active.
+    N11: raises a low-priority warning when Windows becomes unobservable for >= 10 min.
     """
     host = metrics.host if isinstance(metrics.host, dict) else {}
     if not host.get("schema"):
         return []
+    prev_crit = previous_critical or set()
     current = host.get("status") == "ok"
+    conditions: list[AlertCondition] = []
     if not current:
         observations.append(f"Windows 호스트 조회 불가: {host.get('error') or '사유 미확인'}")
+        # Alert only if Windows was previously observed or failed transiently (not on pure non-interop Linux).
+        if (host.get("observed_at") is not None or host.get("status") in ("timeout", "busy", "error")):
+            if 0 < host_unobservable_since <= metrics.timestamp and (
+                metrics.timestamp - host_unobservable_since >= HOST_UNOBSERVABLE_ALERT_SECONDS
+            ):
+                mins = max(1, int((metrics.timestamp - host_unobservable_since) // 60))
+                conditions.append(
+                    AlertCondition(
+                        "warning.host_unobservable",
+                        "warning",
+                        f"Windows 호스트 상태를 {mins}분 이상 관측하지 못했습니다 ({host.get('error') or '원인 미확인'})",
+                        sustain_seconds=0,
+                    )
+                )
     memory = host.get("memory")
     number = lambda value: type(value) in (int, float) and value == value and 0 <= value < 2**63
     observed = host.get("observed_at")
     # A time from the future or an absurd one is not an observation.
     if not number(observed) or observed > metrics.timestamp + 60 or not isinstance(memory, dict):
-        return []
+        return conditions
     stale = "" if current else " (마지막 확인값 · 현재 조회 불가)"
     observed = float(observed)
     sustain = settings.host_alert_sustain_seconds
-    conditions: list[AlertCondition] = []
     available, total = memory.get("available_bytes"), memory.get("total_bytes")
     if number(available):
         gib = available / 2**30
         whole = f" / {total / 2**30:.1f} GiB" if number(total) and total else ""
         reason = f"Windows 가용 RAM {gib:.1f} GiB{whole}{stale}"
-        for level, limit in (("critical", settings.critical_host_available_gib),
+        crit_margin = (min(0.5, max(0.1, (settings.warning_host_available_gib - settings.critical_host_available_gib) * 0.25))
+                       if "critical.host_ram" in prev_crit and settings.warning_host_available_gib > settings.critical_host_available_gib > 0 else 0.0)
+        for level, limit in (("critical", settings.critical_host_available_gib + crit_margin if settings.critical_host_available_gib > 0 else 0.0),
                              ("warning", settings.warning_host_available_gib)):
             if limit > 0 and gib <= limit:
                 conditions.append(AlertCondition(f"{level}.host_ram", level, reason, sustain, observed, current))
@@ -132,7 +162,9 @@ def _host_conditions(metrics: SystemMetrics, settings: Settings, observations: l
     if number(used) and number(limit_bytes) and limit_bytes > 0:
         percent = used / limit_bytes * 100
         reason = f"Windows 커밋 {percent:.0f}% ({used / 2**30:.1f} / {limit_bytes / 2**30:.1f} GiB){stale}"
-        for level, limit in (("critical", settings.critical_host_commit_percent),
+        crit_margin = (min(2.0, max(0.5, (settings.critical_host_commit_percent - settings.warning_host_commit_percent) * 0.25))
+                       if "critical.host_commit" in prev_crit and settings.critical_host_commit_percent > settings.warning_host_commit_percent > 0 else 0.0)
+        for level, limit in (("critical", settings.critical_host_commit_percent - crit_margin if settings.critical_host_commit_percent > 0 else 0.0),
                              ("warning", settings.warning_host_commit_percent)):
             if limit > 0 and percent >= limit:
                 conditions.append(AlertCondition(f"{level}.host_commit", level, reason, sustain, observed, current))
@@ -146,9 +178,13 @@ def evaluate(
     previous: SystemMetrics | None = None,
     condition_since: dict[str, float] | None = None,
     oom_victims: list[str] | None = None,
+    *,
+    previous_critical: set[str] | None = None,
+    host_unobservable_since: float = 0.0,
 ) -> Evaluation:
     conditions: list[AlertCondition] = []
     observations: list[str] = []
+    prev_crit = previous_critical or set()
 
     for disk in metrics.disks:
         if disk.get("kind") != "windows":
@@ -164,9 +200,22 @@ def evaluate(
                 f"({disk['available_bytes'] / 2**30:.1f} GiB / {disk['total_bytes'] / 2**30:.1f} GiB){stale}",
             ))
 
-    conditions.extend(_host_conditions(metrics, settings, observations))
+    conditions.extend(
+        _host_conditions(
+            metrics,
+            settings,
+            observations,
+            previous_critical=prev_crit,
+            host_unobservable_since=host_unobservable_since,
+        )
+    )
 
-    if metrics.mem_available_gib <= settings.critical_available_gib:
+    ram_crit_margin = (
+        min(0.5, max(0.1, (settings.warning_available_gib - settings.critical_available_gib) * 0.25))
+        if "critical.available_ram" in prev_crit and settings.warning_available_gib > settings.critical_available_gib
+        else 0.0
+    )
+    if metrics.mem_available_gib <= settings.critical_available_gib + ram_crit_margin:
         conditions.append(
             AlertCondition(
                 "critical.available_ram",
@@ -190,7 +239,12 @@ def evaluate(
     elif metrics.psi_status == "legacy":
         observations.append("PSI 과거 수집 상태 미확인")
     critical_pressure = False
-    if metrics.psi_full_avg60 is not None and metrics.psi_full_avg60 >= settings.critical_psi_full_avg60:
+    psi_full_threshold = (
+        settings.critical_psi_full_avg60 * 0.85
+        if "critical.psi_full" in prev_crit
+        else settings.critical_psi_full_avg60
+    )
+    if metrics.psi_full_avg60 is not None and metrics.psi_full_avg60 >= psi_full_threshold:
         critical_pressure = True
         conditions.append(
             AlertCondition(
@@ -483,9 +537,16 @@ def _history_disks(disks: list) -> list:
 
 
 def _history_metrics(metrics: SystemMetrics) -> dict:
-    """The host snapshot (with Windows process names) and the GPU readout stay out of history."""
-    data = {key: value for key, value in metrics.to_dict().items() if key not in ("host", "gpu")}
+    """Keep numeric Windows host & GPU summaries; exclude Windows process names and VHD paths."""
+    from .storage import _extract_host_gpu
+    raw = metrics.to_dict()
+    host_mem, gpu_sum = _extract_host_gpu(raw)
+    data = {key: value for key, value in raw.items() if key not in ("host", "gpu")}
     data["disks"] = _history_disks(data.get("disks") or [])
+    if host_mem:
+        data["host_memory"] = host_mem
+    if gpu_sum:
+        data["gpu_summary"] = gpu_sum
     return data
 
 
@@ -505,28 +566,8 @@ def _history_record(metrics: SystemMetrics, snapshot: ProcessSnapshot, evaluatio
 
 
 def append_history(state_dir: Path, record: dict[str, object], retention_days: int) -> None:
-    state_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        stamp = float(record.get("timestamp") or time.time())
-    except (TypeError, ValueError):
-        stamp = time.time()
-    sampled_at = datetime.fromtimestamp(stamp).astimezone()
-    path = state_dir / f"history-{sampled_at:%Y-%m-%d}.jsonl"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-    cutoff = sampled_at.date() - timedelta(days=retention_days)
-    for candidate in state_dir.glob("history-*.jsonl"):
-        try:
-            day = datetime.strptime(candidate.stem.removeprefix("history-"), "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        if day < cutoff:
-            try:
-                candidate.unlink()
-            except OSError:
-                pass
+    from .storage import OwnerHistoryDB
+    OwnerHistoryDB(state_dir).append_resource_sample(record, retention_days)
 
 
 def should_log_sample(
@@ -559,22 +600,8 @@ def _record_channel_results(channel_errors: dict[str, str], results: list[Notifi
 def append_disk_history(state_dir: Path, metrics: SystemMetrics, retention_days: int) -> None:
     if not metrics.disks:
         return
-    state_dir.mkdir(parents=True, exist_ok=True)
-    sampled_at = datetime.fromtimestamp(metrics.timestamp).astimezone()
-    path = state_dir / f"disk-history-{sampled_at:%Y-%m-%d}.jsonl"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"timestamp": metrics.timestamp, "disks": _history_disks(metrics.disks)},
-                                ensure_ascii=False, separators=(",", ":")) + "\n")
-    cutoff = sampled_at.date() - timedelta(days=retention_days)
-    for candidate in state_dir.glob("disk-history-*.jsonl"):
-        try:
-            day = datetime.strptime(candidate.stem.removeprefix("disk-history-"), "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        if day < cutoff:
-            candidate.unlink(missing_ok=True)
+    from .storage import OwnerHistoryDB
+    OwnerHistoryDB(state_dir).append_disk_sample(metrics.timestamp, _history_disks(metrics.disks), retention_days)
 
 
 def in_quiet_hours(now: float, spec: str) -> bool:
@@ -696,7 +723,7 @@ def next_email_heartbeat_at(
     raise ValueError('Heartbeat schedule has no upcoming local minute')
 
 
-def sample(settings: Settings, notify: bool = False, persist: bool = True,
+def sample(settings: Settings, persist: bool = True,
            shared_dir: Path = SHARED_DIR, incident_mode: bool = False) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
     state_path = settings.state_path / "state.json"
     state = load_state(state_path)
@@ -739,13 +766,26 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
     )
     if sample_gap:
         condition_since = {}
+    now = metrics.timestamp
+    host_unobservable_since = 0.0
+    if isinstance(metrics.host, dict) and metrics.host.get("schema"):
+        if metrics.host.get("status") == "ok":
+            host_unobservable_since = 0.0
+        else:
+            prev_unobs = _state_float(state, "host_unobservable_since")
+            host_unobservable_since = prev_unobs if 0 < prev_unobs <= now else now
+    previous_critical = {
+        key for key in condition_since if key.startswith("critical.")
+    }
     oom_victims = (
         oom_kill_victims(previous.timestamp)
         if previous and metrics.oom_kills > previous.oom_kills
         else []
     )
     evaluation = evaluate(
-        metrics, snapshot, settings, previous, condition_since, oom_victims
+        metrics, snapshot, settings, previous, condition_since, oom_victims,
+        previous_critical=previous_critical,
+        host_unobservable_since=host_unobservable_since,
     )
 
     old_severity = str(state.get("severity", "normal"))
@@ -769,25 +809,17 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         else {}
     )
     last_email_hour_slot = str(state.get("last_email_hour_slot", "") or "")
-    now = metrics.timestamp
     last_slot_time = _last_email_slot_time(last_email_hour_slot, settings)
     if last_slot_time is not None and last_slot_time > now:
         evaluation.observations.append('미래 heartbeat 처리 기록을 현재 스케줄로 재평가합니다.')
     normal_since = 0.0 if sample_gap else _state_float(state, "normal_since")
-    # Start of the current abnormal episode; condition_since is emptied as soon
-    # as the conditions clear, so it cannot date the episode at recovery time.
     abnormal_since = _state_float(state, "abnormal_since")
     recovery_from_severity = (
         old_severity if old_severity != "normal" else old_notified_severity
     )
     recovery_from_reasons = old_reasons if old_severity != "normal" else notified_reasons
-    # Keep PSI alert identity independently of other resource alerts, including
-    # across daemon restarts. Missing data clears pending sustain streaks but
-    # cannot prove an active alert recovered.
     previous_psi_alert = state.get("psi_alert")
     if not isinstance(previous_psi_alert, dict):
-        # Legacy states have no independent identity; recover it once from the
-        # old reasons. An explicit empty dict means PSI already recovered.
         psi_reasons = [r for r in recovery_from_reasons if "PSI" in r]
         previous_psi_alert = ({"severity": recovery_from_severity, "reasons": psi_reasons}
                               if psi_reasons and recovery_from_severity != "normal" else {})
@@ -806,9 +838,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
             psi_normal_since = started if not sample_gap and 0 < started <= now else now
             if now - psi_normal_since < settings.recovery_sustain_seconds:
                 psi_alert = previous_psi_alert
-                # Other alerts must not erase PSI's independent recovery streak.
-                # With no other condition, the existing global recovery timer
-                # supplies the hold, avoiding two consecutive grace periods.
                 hold_psi = evaluation.severity != "normal"
     if hold_psi:
         if psi_alert["severity"] == "critical" or evaluation.severity == "normal":
@@ -831,9 +860,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         evaluation.reasons.extend(r for r in missing_disk_reasons if r not in evaluation.reasons)
         evaluation.pending_reasons.append('디스크 관측 재개 후 정상 확인 필요')
         normal_since = 0.0
-    # Same rule for Windows itself: an alert whose value can no longer be read is
-    # held, not cleared by the absence of a fresh condition. "Read" is judged per
-    # value, as in the incident store, and never for a level that is switched off.
     from .incidents import _host_limits_off, _unobserved
     reason_severity = state.get("reason_severity") if isinstance(state.get("reason_severity"), dict) else {}
     missing_host_reasons = []
@@ -844,7 +870,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         if key and not _host_limits_off(key, settings, level) and _unobserved({"key": key}, metrics):
             missing_host_reasons.append(reason)
     if missing_host_reasons and recovery_from_severity != 'normal':
-        # Held at the level these reasons had, not at whatever else was active then.
         held = "critical" if any(reason_severity.get(r, recovery_from_severity) == "critical"
                                  for r in missing_host_reasons) else "warning"
         if held == 'critical' or evaluation.severity == 'normal':
@@ -852,7 +877,7 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         evaluation.reasons.extend(r for r in missing_host_reasons if r not in evaluation.reasons)
         evaluation.pending_reasons.append('Windows 관측 재개 후 정상 확인 필요')
         normal_since = 0.0
-    evaluation, normal_since, recovery_ready = stabilize_recovery(
+    evaluation, normal_since, _recovery_ready = stabilize_recovery(
         evaluation,
         recovery_from_severity,
         recovery_from_reasons,
@@ -860,120 +885,10 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         normal_since,
         settings,
     )
-    # If the optional heartbeat is enabled, a nonnormal status email also
-    # counts as that condition's reminder to avoid nearby duplicates.
-    if evaluation.severity != "normal" and last_email_status > last_alert:
-        last_alert = last_email_status
-    should_alert = False
-    disk_conditions = sorted(key for key in evaluation.condition_since if ".disk." in key)
-    raw_notified_disks = state.get("notified_disk_conditions", [])
-    old_notified_disks = [str(key) for key in raw_notified_disks] if isinstance(raw_notified_disks, list) else []
-    raw_disk_normal = state.get("disk_normal_since", {})
-    disk_normal_since = dict(raw_disk_normal) if isinstance(raw_disk_normal, dict) and not sample_gap else {}
-    # Retain notification identities through the recovery grace period so a
-    # drive oscillating around 20% does not generate a fresh alert every sample.
-    for key in list(old_notified_disks):
-        drive = key.split(".disk.", 1)[-1]
-        current_disk = disks_by_id.get(drive)
-        if current_disk is None:
-            if drive not in configured_drives:
-                old_notified_disks.remove(key)
-            disk_normal_since.pop(drive, None)
-        elif current_disk.get("status") == "ok" and disk_severity(
-            current_disk, *disk_limits(settings, drive)
-        ) == "normal":
-            try:
-                started = float(disk_normal_since.get(drive, now))
-            except (TypeError, ValueError):
-                started = now
-            disk_normal_since[drive] = min(started, now)
-            if now - disk_normal_since[drive] >= settings.recovery_sustain_seconds:
-                old_notified_disks.remove(key)
-                disk_normal_since.pop(drive, None)
-        else:
-            disk_normal_since.pop(drive, None)
-    new_disk_condition = bool(set(disk_conditions) - set(old_notified_disks))
-    alert_severity = evaluation.severity
-    title = _event_title(metrics)
-    recovery_duration = 0.0
-    if evaluation.severity != "normal":
-        should_alert = new_disk_condition or alert_reminder_due(
-            evaluation.severity,
-            old_notified_severity,
-            now,
-            last_alert,
-            settings,
-            snoozed=read_snooze_until(shared_dir, now) > 0,
-        )
-    elif old_notified_severity != "normal" and recovery_ready:
-        if settings.recovery_notifications:
-            should_alert = True
-            alert_severity = "recovery"
-            title = _event_title(metrics, "WSL 자원 회복")
-            # The episode ended when the normal streak began, not when the
-            # recovery_sustain_seconds confirmation finished. A start recorded
-            # only after that streak began (state from an older version) yields
-            # no positive span, so no duration line is claimed.
-            if 0 < abnormal_since <= normal_since <= now:
-                recovery_duration = normal_since - abnormal_since
-        else:
-            old_notified_severity = "normal"
-            notified_reasons = []
-
-    if notify and should_alert:
-        message, html_message = _event_reports(metrics, snapshot, evaluation)
-        if alert_severity == "recovery" and recovery_duration > 0:
-            line = f"비정상 상태는 약 {_duration_label(recovery_duration)} 동안 지속됐습니다."
-            message = f"{message}\n{line}"
-            html_message = html_message.replace(
-                "</body>", f"<p>{html.escape(line)}</p></body>", 1
-            )
-        results = Notifier(settings).send(
-            title,
-            message,
-            alert_severity,
-            html_message=html_message,
-        )
-        _log_notification_results(results)
-        _record_channel_results(channel_errors, results)
-        last_alert = now
-        old_notified_severity = evaluation.severity
-        notified_reasons = evaluation.reasons
-        by_drive = {key.split(".disk.", 1)[-1]: key for key in old_notified_disks}
-        by_drive.update({key.split(".disk.", 1)[-1]: key for key in disk_conditions})
-        old_notified_disks = sorted(by_drive.values())
-        if any(result.channel == "gmail" for result in results):
-            if any(result.channel == 'gmail' and not result.skipped for result in results):
-                last_email_status = now
-            if any(result.channel == 'gmail' and result.sent for result in results):
-                last_email_success = now
-            if email_heartbeat_due(now, last_email_hour_slot, settings):
-                # This sample's alert already processed the latest due slot.
-                last_email_hour_slot = email_heartbeat_slot(now, settings)
-
-    if notify and email_heartbeat_due(now, last_email_hour_slot, settings):
-        message, html_message = _event_reports(metrics, snapshot, evaluation)
-        results = Notifier(settings).send(
-            _event_title(metrics, "WSL 상태"),
-            message,
-            evaluation.severity,
-            channels={"gmail"},
-            html_message=html_message,
-        )
-        _log_notification_results(results)
-        _record_channel_results(channel_errors, results)
-        # Record the attempt as well as success so a broken SMTP configuration
-        # cannot trigger a retry every 15 seconds.
-        if any(result.channel == 'gmail' and not result.skipped for result in results):
-            last_email_status = now
-        if any(result.channel == 'gmail' and result.sent for result in results):
-            last_email_success = now
-        last_email_hour_slot = email_heartbeat_slot(now, settings)
-        if evaluation.severity != "normal":
-            last_alert = now
-
     if evaluation.severity == "normal":
         abnormal_since = 0.0
+        old_notified_severity = "normal"
+        notified_reasons = []
     elif not 0 < abnormal_since <= now:
         abnormal_since = min(evaluation.condition_since.values(), default=now)
 
@@ -986,7 +901,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         "notified_severity": old_notified_severity,
         "notified_reasons": notified_reasons,
         "reasons": evaluation.reasons,
-        # Level of each reason, so a held reason keeps its own severity later.
         "reason_severity": {**{r: s for r, s in reason_severity.items() if r in evaluation.reasons},
                             **{c["reason"]: c["severity"] for c in evaluation.conditions}},
         "observations": evaluation.observations,
@@ -995,14 +909,13 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
         "normal_since": normal_since,
         "psi_alert": psi_alert,
         "psi_normal_since": psi_normal_since,
+        "host_unobservable_since": host_unobservable_since,
         "abnormal_since": abnormal_since,
         "last_alert": last_alert,
         "last_email_status": last_email_status,
         "last_email_success": last_email_success,
         "last_email_hour_slot": last_email_hour_slot,
         "last_channel_errors": channel_errors,
-        "notified_disk_conditions": old_notified_disks,
-        "disk_normal_since": disk_normal_since,
         "metrics": metrics.to_dict(),
         "sessions": [session.to_dict() for session in snapshot.sessions],
         "mcp_rss_kib": snapshot.mcp_rss_kib,
@@ -1019,8 +932,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
                 try:
                     previous_incidents = read_store(incident_path)
                 except DamagedStore:
-                    # Unreadable content would stop every alert until someone
-                    # repaired it by hand. Keep it aside and start again.
                     aside = set_damage_aside(incident_path, now)
                     print(f'incident store was unreadable; kept as {aside.name} and restarted', flush=True)
                     previous_incidents = read_store(incident_path)
@@ -1033,8 +944,6 @@ def sample(settings: Settings, notify: bool = False, persist: bool = True,
                 atomic_write(incident_path, reconcile(previous_incidents, evaluation.conditions, snapshot,
                                                       metrics, settings, pending=pending))
             except (OSError, ValueError):
-                # A later version's store or a filesystem error: leave the file
-                # alone and keep sampling.
                 print('incident storage unavailable; resource sample retained', flush=True)
     return metrics, snapshot, evaluation
 
@@ -1051,7 +960,7 @@ def record_history(
     last_history: float,
     last_disk_history: float,
 ) -> tuple[float, float]:
-    """Append due history records; return the updated (last_history, last_disk_history)."""
+    """Append due history records to SQLite WAL; return updated (last_history, last_disk_history)."""
     if metrics.timestamp - last_history >= settings.history_interval_seconds:
         append_history(
             settings.state_path,
@@ -1059,11 +968,6 @@ def record_history(
             settings.retention_days,
         )
         last_history = metrics.timestamp
-        try:
-            from .history import maintain_rollups
-            maintain_rollups(settings.state_path, metrics.timestamp)
-        except Exception as exc:  # Aggregates are optional; readers fall back to raw files.
-            print(f"history rollup unavailable: {type(exc).__name__}", flush=True)
     if metrics.disks and metrics.timestamp - last_disk_history >= DISK_HISTORY_INTERVAL_SECONDS:
         append_disk_history(settings.state_path, metrics, settings.retention_days)
         last_disk_history = metrics.timestamp
@@ -1228,13 +1132,19 @@ def _run_locked(settings: Settings) -> None:
     deliveries = DeliveryWorker(settings, SHARED_DIR)
     deliveries.start()
     stopping = False
+    wake_event = threading.Event()
 
     def stop(_signum: int, _frame: object) -> None:
         nonlocal stopping
         stopping = True
+        wake_event.set()
+
+    def wake(_signum: int, _frame: object) -> None:
+        wake_event.set()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, wake)
     last_history = last_disk_history = 0.0
     last_logged_at: float | None = None
     last_logged_severity: str | None = None
@@ -1244,6 +1154,7 @@ def _run_locked(settings: Settings) -> None:
     notify_systemd('READY=1')
     last_feed = time.monotonic()
     while not stopping:
+        wake_event.clear()
         try:
             apply_config_request(settings)
         except Exception as exc:  # A bad request must never stop monitoring.
@@ -1260,7 +1171,7 @@ def _run_locked(settings: Settings) -> None:
                 print(f"config reload error={type(exc).__name__}: {exc}", flush=True)
         started = time.monotonic()
         try:
-            metrics, snapshot, evaluation = sample(settings, notify=False, incident_mode=True)
+            metrics, snapshot, evaluation = sample(settings, incident_mode=True)
             deliveries.engine.settings = settings
             last_history, last_disk_history = record_history(
                 settings, metrics, snapshot, evaluation, last_history, last_disk_history
@@ -1285,7 +1196,8 @@ def _run_locked(settings: Settings) -> None:
         remaining = max(0.0, settings.interval_seconds - (time.monotonic() - started))
         end = time.monotonic() + remaining
         while not stopping and time.monotonic() < end:
-            time.sleep(max(0.0, min(1.0, end - time.monotonic())))
+            if wake_event.wait(max(0.0, min(1.0, end - time.monotonic()))):
+                break
             if time.monotonic() - last_feed >= WATCHDOG_FEED_SECONDS:
                 notify_systemd('WATCHDOG=1')
                 last_feed = time.monotonic()

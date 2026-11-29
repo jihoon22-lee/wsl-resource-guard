@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import struct
 import subprocess
 import threading
 import time
@@ -334,8 +335,8 @@ def _trusted(path: Path):
             raise PermissionError('Owner worker installation is not root-owned and immutable')
 
 
-def call_owner(owner, operation: str, args: dict | None = None):
-    """Spawn with credentials dropped *before* Python starts or files are opened."""
+def _launch_spec(owner, entry: str) -> tuple[list[str], dict]:
+    """Validate installation trust and return (argv, popen_kwargs) with dropped credentials."""
     root = Path(__file__).resolve().parents[1]
     executable = Path('/usr/bin/python3').resolve()
     credentials = {}
@@ -351,15 +352,131 @@ def call_owner(owner, operation: str, args: dict | None = None):
         credentials = {'user': owner.pw_uid, 'group': owner.pw_gid, 'extra_groups': ()}
     elif os.geteuid() != owner.pw_uid:
         raise PermissionError('Owner credentials unavailable')
-    script = 'import sys;sys.path.insert(0, ' + repr(str(root)) + ');from wsl_resource_guard.owner_worker import main;main()'
+    script = f'import sys;sys.path.insert(0, {repr(str(root))});from wsl_resource_guard.owner_worker import {entry};{entry}()'
+    kwargs = {
+        'stdin': subprocess.PIPE,
+        'stdout': subprocess.PIPE,
+        'stderr': subprocess.DEVNULL,
+        'cwd': '/',
+        'env': {'HOME': owner.pw_dir, 'USER': owner.pw_name, 'LOGNAME': owner.pw_name,
+                'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+        'shell': False,
+        'close_fds': True,
+        **credentials,
+    }
+    return [str(executable), '-I', '-c', script], kwargs
+
+
+def _read_exact(fd: int, size: int, deadline: float) -> bytes:
+    buf = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while len(buf) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError('Owner read timed out')
+            chunk = os.read(fd, min(65536, size - len(buf)))
+            if not chunk:
+                raise EOFError('Owner worker closed stream')
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+class ResidentOwnerWorker:
+    """Long-lived, credential-dropped owner worker.
+
+    Avoids spawning a new Python interpreter and walking the package tree on
+    every 3-second SSE poll, while preserving the exact privilege boundary and
+    automatically respawning on crash or timeout.
+    """
+
+    def __init__(self, owner):
+        self.owner = owner
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+    def _spawn(self) -> subprocess.Popen:
+        argv, kwargs = _launch_spec(self.owner, 'serve')
+        return subprocess.Popen(argv, **kwargs)
+
+    def _reset(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset()
+
+    def call(self, operation: str, args: dict | None = None):
+        payload = json.dumps({'op': operation, 'args': args or {}}).encode()
+        if len(payload) > 4096:
+            raise ValueError('Owner read request exceeds limit')
+        frame = struct.pack('>I', len(payload)) + payload
+        with self._lock:
+            last_error: Exception | None = None
+            for attempt in range(2):
+                if self._proc is None or self._proc.poll() is not None:
+                    self._reset()
+                    self._proc = self._spawn()
+                proc = self._proc
+                deadline = time.monotonic() + TIMEOUT
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(frame)
+                    proc.stdin.flush()
+                    header = _read_exact(proc.stdout.fileno(), 4, deadline)
+                    (length,) = struct.unpack('>I', header)
+                    if length > MAX_OUTPUT:
+                        self._reset()
+                        raise ValueError('Owner read output exceeds limit')
+                    body = _read_exact(proc.stdout.fileno(), length, deadline)
+                    reply = json.loads(body)
+                    if not isinstance(reply, dict):
+                        raise ValueError('Invalid owner worker reply')
+                    if not reply.get('ok'):
+                        err_type = reply.get('type', 'OSError')
+                        message = str(reply.get('error') or 'Owner read failed')
+                        if err_type == 'ValueError':
+                            raise ValueError(message)
+                        raise OSError(message)
+                    return reply['data']
+                except (BrokenPipeError, EOFError) as exc:
+                    self._reset()
+                    last_error = exc
+                    if attempt == 0:
+                        continue
+                    raise OSError('Owner read failed') from None
+                except TimeoutError:
+                    self._reset()
+                    raise
+                except Exception:
+                    if proc.poll() is not None:
+                        self._reset()
+                    raise
+            raise OSError(f'Owner read failed: {last_error}')
+
+
+def call_owner(owner, operation: str, args: dict | None = None):
+    """Spawn with credentials dropped *before* Python starts or files are opened."""
     payload = json.dumps({'op': operation, 'args': args or {}}).encode()
     if len(payload) > 4096:
         raise ValueError('Owner read request exceeds limit')
-    with subprocess.Popen([str(executable), '-I', '-c', script],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            cwd='/', env={'HOME': owner.pw_dir, 'USER': owner.pw_name, 'LOGNAME': owner.pw_name,
-                          'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
-            shell=False, close_fds=True, **credentials) as child:
+    argv, kwargs = _launch_spec(owner, 'main')
+    with subprocess.Popen(argv, **kwargs) as child:
         try:
             child.stdin.write(payload)
             child.stdin.close()
@@ -385,6 +502,42 @@ def call_owner(owner, operation: str, args: dict | None = None):
             child.kill()
             child.wait()
             raise
+
+
+def serve():
+    """Persistent framed JSON-RPC loop running inside the unprivileged owner worker."""
+    import resource
+    import sys
+    # Generous virtual address space to accommodate V8 (paseo-health) + SQLite mmap;
+    # memory usage stays bounded by fixed caches and MAX_OUTPUT.
+    resource.setrlimit(resource.RLIMIT_AS, (2048 * 1024 * 1024, 2048 * 1024 * 1024))
+    reader = OwnerData()
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    while True:
+        header = stdin.read(4)
+        if not header or len(header) < 4:
+            break
+        (length,) = struct.unpack('>I', header)
+        if length == 0 or length > 4096:
+            break
+        raw = stdin.read(length)
+        if len(raw) < length:
+            break
+        try:
+            request = json.loads(raw)
+            result = dispatch(request['op'], request.get('args', {}), reader=reader)
+            reply = {'ok': True, 'data': result}
+        except ValueError as exc:
+            reply = {'ok': False, 'type': 'ValueError', 'error': str(exc)[:400]}
+        except Exception as exc:
+            reply = {'ok': False, 'type': type(exc).__name__, 'error': f'{type(exc).__name__}'}
+        output = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode()
+        if len(output) > MAX_OUTPUT:
+            output = json.dumps({'ok': False, 'type': 'ValueError',
+                                 'error': 'Owner read output exceeds limit'}).encode()
+        stdout.write(struct.pack('>I', len(output)) + output)
+        stdout.flush()
 
 
 def main():

@@ -24,9 +24,10 @@
 | `severity`, `reasons`, `reason_severity`, `observations`, `pending_reasons` | 현재 판정과 그 근거, 근거별 위험도, 관찰 항목, 판정 대기 사유 |
 | `condition_since`, `normal_since`, `abnormal_since` | 조건별 지속 시작 시각, 정상·비정상 구간의 시작 |
 | `psi_alert`, `psi_normal_since` | PSI 경보의 독립 유지 상태 |
+| `host_unobservable_since` | Windows 호스트 관측 실패가 연속 시작된 시각 (N11 경보 판단용) |
 | `metrics` | 아래 "자원 값" |
 | `sessions`, `mcp_rss_kib`, `mcp_count`, `mcp_process_count`, `cpu_jiffies` | LLM 세션·MCP 트리 집계와 CPU 사용률 계산용 누적값 |
-| `notified_severity`, `notified_reasons`, `notified_disk_conditions`, `disk_normal_since`, `last_alert`, `last_email_status`, `last_email_success`, `last_email_hour_slot`, `last_channel_errors` | `wrg once --notify`의 구형 알림 경로가 쓰는 상태. 상시 Guard의 알림은 `incidents.json`과 `delivery.json`을 씁니다 |
+| `notified_severity`, `notified_reasons`, `last_alert`, `last_email_status`, `last_email_success`, `last_email_hour_slot`, `last_channel_errors` | 하위 호환 유지 필드. 상시 Guard의 알림은 `incidents.json`과 `delivery.json`을 씁니다 |
 
 자원 값(`metrics`)의 필드:
 
@@ -76,7 +77,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 | `recovery_pending`, `recovery_since`, `recovery_checked_at`, `recovery_paused`, `recovery_confirmed_at`, `recovery_unconfirmed` | 해소 뒤 회복 확정까지의 관찰 상태. `recovery_unconfirmed`는 관측으로 확정하지 못해 회복을 알리지 않기로 한 행이며 화면에 "감시 종료 · 회복 미확인"으로 표시합니다 |
 | `reason`, `initial_reason`, `guidance`, `evidence`, `measurement`, `initial_value` | 표시 문구와 관측 근거 |
 | `targets` | 관련 세션·도구의 요약(신원, 종류, 프로젝트, RSS, 종료 가능 여부) |
-| `transitions`, `recurrences`, `stale` | 최근 상태 전이 16개, 재발 횟수, 이 사건의 값을 지금 읽을 수 없는지 여부(참이면 Critical도 Warning 재알림 간격을 씁니다) |
+| `transitions`, `recurrences`, `stale`, `last_critical_at` | 최근 상태 전이 16개, 재발 횟수, 현재 관측 불가 여부, 직전 Critical 알림 시각(N10 재상승 억제용) |
 
 ### `delivery.json` — 사건별 전달 기록
 
@@ -100,8 +101,9 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 파일 | 내용 |
 |---|---|
-| `history-YYYY-MM-DD.jsonl` | 한 줄에 표본 하나: `timestamp`, `severity`, `reasons`, `observations`, `pending_reasons`, `metrics`, `sessions`, `mcp_rss_kib`, `mcp_count`, `mcp_process_count` |
-| `disk-history-YYYY-MM-DD.jsonl` | 한 시간에 한 줄: `timestamp`, `disks` |
+| `history.db` | SQLite WAL 시계열 저장소 (`resource_samples`·`session_samples`·`disk_samples`, Windows 호스트/GPU 수치 요약 포함, 프로세스 이름·VHD 경로 제외). 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`을 1회 자동 임포트하고 원본은 백업으로 보존합니다 |
+| `history-YYYY-MM-DD.jsonl` | 구형 이력 파일(읽기 호환·백업 보존) |
+| `disk-history-YYYY-MM-DD.jsonl` | 구형 디스크 이력 파일(읽기 호환·백업 보존) |
 | `rollup-YYYY-MM-DD.jsonl` | 지난 날짜의 이력 집계. 첫 줄은 `version`, `bucket_seconds`(300), `source`(원본 이력 파일의 크기와 수정 시각), 둘째 줄은 `buckets`(그래프용 5분 집계), `attribution`(프로젝트별 메모리), `sessions`(세션별 최고치). 원본에서 다시 만들 수 있는 파생 자료이며, `source`가 원본과 다르거나 행의 형식이 맞지 않으면 읽는 쪽이 무시하고 원본을 읽습니다 |
 | `scheduled-delivery.json` | 정기 이메일의 `slot`, `status`, `attempted_at`, `finished_at`, `last_attempt_at`, `last_success_at` |
 | `weekly-report.json` | 주간 리포트의 `slot`, `sent_at`, `status`(`sending`·`sent`·`failed`·`skipped`), `attempts`, `next_attempt_at`, `results` |

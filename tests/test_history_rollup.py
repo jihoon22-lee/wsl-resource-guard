@@ -210,7 +210,7 @@ class RollupTests(unittest.TestCase):
                 self.assertEqual(history.session_history(self.state, self.start, now=self.now), sessions)
                 self.assertEqual(history.memory_attribution(self.state, self.start, 3600), attribution)
 
-    def test_guard_maintains_rollups_when_it_appends_history(self):
+    def test_guard_writes_history_to_sqlite_and_imports_legacy_jsonl(self):
         from wsl_resource_guard import daemon
         from wsl_resource_guard.config import Settings
         import sys
@@ -219,15 +219,11 @@ class RollupTests(unittest.TestCase):
         settings = Settings(state_dir=str(self.state))
         current = metrics(8.0, timestamp=self.now)
         evaluation = daemon.Evaluation('normal', [], [])
-        with patch('builtins.print'):
-            daemon.record_history(settings, current, snapshot(), evaluation, 0.0, self.now)
-        self.assertEqual(len(list(self.state.glob('rollup-*.jsonl'))), 1)
-        for offset, error in ((60, OSError('disk full')), (120, TypeError('malformed line'))):
-            with patch.object(history, 'maintain_rollups', side_effect=error), patch('builtins.print') as out:
-                last, _ = daemon.record_history(settings, metrics(8.0, timestamp=self.now + offset), snapshot(),
-                                                evaluation, 0.0, self.now)
-            self.assertEqual(last, self.now + offset)             # sampling is not disturbed
-            self.assertIn('history rollup unavailable', out.call_args.args[0])
+        daemon.record_history(settings, current, snapshot(), evaluation, 0.0, self.now)
+        self.assertTrue((self.state / 'history.db').is_file())
+        rows = history.read_history(self.state, self.start)
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows[-1]['timestamp'], self.now)
 
 
 if __name__ == '__main__':

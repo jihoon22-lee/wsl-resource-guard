@@ -332,8 +332,10 @@ class OomVictimTests(unittest.TestCase):
 
 
 class SampleStateTests(unittest.TestCase):
-    def test_malformed_email_preserves_samples_history_and_reminder_interval(self):
+    def test_malformed_email_preserves_samples_history_and_incident_delivery(self):
         from unittest.mock import MagicMock
+        from wsl_resource_guard.delivery import Delivery
+        from wsl_resource_guard.history import read_history
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(state_dir=directory, windows_toast_enabled=False,
                                 push_enabled=False, email_heartbeat_enabled=False,
@@ -343,6 +345,8 @@ class SampleStateTests(unittest.TestCase):
                        "discord_webhook_url": "https://discord.com/api/webhooks/fixture"}
             response = MagicMock()
             response.__enter__.return_value.status = 204
+            now = [100.0]
+            delivery = Delivery(settings, Path(directory), clock=lambda: now[0])
             with (patch.object(Settings, "load_secrets", return_value=secrets),
                   patch("wsl_resource_guard.daemon.read_system_metrics") as reader,
                   patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
@@ -351,18 +355,17 @@ class SampleStateTests(unittest.TestCase):
                   patch("wsl_resource_guard.notifications.smtplib.SMTP_SSL") as smtp):
                 history_at = disk_at = 0
                 for stamp in (100, 115):
+                    now[0] = float(stamp)
                     reader.return_value = metrics(1.0, timestamp=stamp)
-                    current, processes, evaluation = sample(settings, notify=True, shared_dir=Path(directory))
+                    current, processes, evaluation = sample(settings, incident_mode=True)
                     history_at, disk_at = record_history(settings, current, processes, evaluation,
                                                          history_at, disk_at)
+                    delivery.tick()
                     self.assertEqual(load_state(Path(directory)/"state.json")["updated_at"], stamp)
-                saved = load_state(Path(directory)/"state.json")
-                self.assertIn("gmail", saved["last_channel_errors"])
-                self.assertNotIn("discord", saved["last_channel_errors"])
                 self.assertEqual(sent.call_count, 1)  # Failed Gmail must not repeat the Discord alert.
                 smtp.assert_not_called()
-            lines = [line for p in Path(directory).glob("history-*.jsonl") for line in p.read_text().splitlines()]
-            self.assertEqual([json.loads(line)["timestamp"] for line in lines], [100, 115])
+            rows = read_history(Path(directory), 0)
+            self.assertEqual([row["timestamp"] for row in rows], [100, 115])
 
     def test_corrupted_state_fields_do_not_stop_sampling(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -374,8 +377,6 @@ class SampleStateTests(unittest.TestCase):
                         "last_alert": "not-a-number",
                         "last_email_status": {"broken": True},
                         "normal_since": [1, 2],
-                        "notified_disk_conditions": "oops",
-                        "disk_normal_since": ["oops"],
                         "condition_since": {"warning.available_ram": "junk"},
                         "metrics": {
                             "timestamp": "soon",
@@ -395,15 +396,11 @@ class SampleStateTests(unittest.TestCase):
                 patch("wsl_resource_guard.daemon.read_system_metrics", return_value=metrics(8.0)),
                 patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
                 patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
             ):
-                notifier.return_value.send.return_value = []
-                _, _, evaluation = sample(settings, notify=True)
+                _, _, evaluation = sample(settings, incident_mode=True)
             self.assertEqual(evaluation.severity, "normal")
             saved = json.loads(state_path.read_text())
             self.assertEqual(saved["severity"], "normal")
-            self.assertEqual(saved["notified_disk_conditions"], [])
-            self.assertEqual(saved["disk_normal_since"], {})
             self.assertEqual(saved["last_channel_errors"], {})
 
     def test_read_only_sample_does_not_write_state(self) -> None:
@@ -420,33 +417,6 @@ class SampleStateTests(unittest.TestCase):
                 sample(settings, persist=False)
             self.assertEqual(state_path.read_bytes(), before)
 
-    def test_channel_failures_are_recorded_and_cleared(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            settings = Settings(state_dir=directory)
-            state_path = Path(directory) / "state.json"
-            with (
-                patch("wsl_resource_guard.daemon.read_system_metrics") as read_metrics,
-                patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
-                patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
-            ):
-                notifier.return_value.send.return_value = [
-                    NotificationResult("gmail", False, "smtp refused")
-                ]
-                read_metrics.return_value = metrics(1.0, timestamp=100)
-                sample(settings, notify=True)
-                self.assertEqual(
-                    load_state(state_path)["last_channel_errors"], {"gmail": "smtp refused"}
-                )
-                notifier.return_value.send.return_value = [
-                    NotificationResult("gmail", True, "sent")
-                ]
-                read_metrics.return_value = metrics(
-                    1.0, timestamp=100 + settings.critical_reminder_seconds
-                )
-                sample(settings, notify=True)
-                self.assertEqual(load_state(state_path)["last_channel_errors"], {})
-
     def test_skipped_channels_clear_old_not_configured_errors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(state_dir=directory)
@@ -459,21 +429,8 @@ class SampleStateTests(unittest.TestCase):
                 patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
                 patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None),
             ):
-                sample(settings, notify=True)
+                sample(settings)
             self.assertEqual(load_state(state_path)["last_channel_errors"], {"gmail": "smtp refused"})
-            with (
-                patch("wsl_resource_guard.daemon.read_system_metrics", return_value=metrics(1.0, timestamp=200)),
-                patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
-                patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
-            ):
-                notifier.return_value.send.return_value = [
-                    NotificationResult("gmail", True, "sent"),
-                    NotificationResult("discord", False, "webhook not configured", skipped=True),
-                ]
-                sample(settings, notify=True)
-            self.assertEqual(load_state(state_path)["last_channel_errors"], {})
 
     def test_vmmem_attempt_time_is_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -519,7 +476,8 @@ class SampleStateTests(unittest.TestCase):
             self.assertEqual(read.call_args.args[1], "/mnt/c/Users/USER/x/ext4.vhdx")  # detected path is used
             record = json.dumps(_history_record(sampled, processes, evaluation))
             append_disk_history(Path(directory), sampled, 14)
-            written = "".join(p.read_text() for p in Path(directory).glob("disk-history-*.jsonl"))
+            from wsl_resource_guard.disks import daily_disk_records
+            written = json.dumps(daily_disk_records(Path(directory), 14))
             for text in (record, written):
                 self.assertNotIn("private-app", text)
                 self.assertNotIn("Users/USER", text)
@@ -741,6 +699,8 @@ class SampleStateTests(unittest.TestCase):
             self.assertEqual(read.call_args.args[0].timestamp, 100)
 
     def test_disk_history_is_hourly_while_resource_history_stays_per_minute(self) -> None:
+        from wsl_resource_guard.disks import recent_disk_records
+        from wsl_resource_guard.history import read_history
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(state_dir=directory)
             last = (0.0, 0.0)
@@ -749,135 +709,26 @@ class SampleStateTests(unittest.TestCase):
                 sampled = metrics(8.0, timestamp=start + minute * 60)
                 sampled.disks = [{"id": "C:", "kind": "windows", "status": "ok"}]
                 last = record_history(settings, sampled, snapshot(), Evaluation("normal", [], []), *last)
-            day = datetime.fromtimestamp(start).strftime("%Y-%m-%d")
-            history = (Path(directory) / f"history-{day}.jsonl").read_text().splitlines()
-            disk_history = (Path(directory) / f"disk-history-{day}.jsonl").read_text().splitlines()
-            self.assertEqual(len(history), 6)
-            self.assertEqual([json.loads(line)["timestamp"] for line in disk_history],
-                             [start, start + 3600])
+            rows = read_history(Path(directory), start - 1)
+            self.assertEqual(len(rows), 6)
+            from wsl_resource_guard.storage import OwnerHistoryDB
+            disk_rows = OwnerHistoryDB(Path(directory)).query_recent_disks(start - 1)
+            self.assertEqual([r["timestamp"] for r in disk_rows], [start, start + 3600])
 
-    def test_history_files_use_local_date_and_rotate(self) -> None:
+    def test_history_db_is_private_and_prunes_old_samples(self) -> None:
+        from wsl_resource_guard.daemon import _history_record
+        from wsl_resource_guard.history import read_history
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            (path / "history-2000-01-01.jsonl").write_text("old\n")
+            old_ts = datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc).timestamp()
             stamp = datetime(2026, 1, 1, 20, 0, tzinfo=timezone.utc).timestamp()
-            append_history(path, {"timestamp": stamp}, 14)
-            local_day = datetime.fromtimestamp(stamp).astimezone().strftime("%Y-%m-%d")
-            utc_day = datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d")
-            self.assertTrue((path / f"history-{local_day}.jsonl").exists())
-            self.assertEqual(
-                json.loads((path / f"history-{local_day}.jsonl").read_text()),
-                {"timestamp": stamp},
-            )
-            if local_day != utc_day:
-                self.assertFalse((path / f"history-{utc_day}.jsonl").exists())
-            self.assertFalse((path / "history-2000-01-01.jsonl").exists())
-
-    def test_recovery_message_reports_abnormal_duration(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            settings = Settings(state_dir=directory)
-            state_path = Path(directory) / "state.json"
-            state_path.write_text(
-                json.dumps(
-                    {
-                        "severity": "warning",
-                        "notified_severity": "warning",
-                        "notified_reasons": ["가용 RAM 3.5 GiB"],
-                        "reasons": ["가용 RAM 3.5 GiB"],
-                        "normal_since": 880,
-                        "abnormal_since": 60,
-                        "metrics": metrics(12, timestamp=985).to_dict(),
-                        "condition_since": {},
-                    }
-                )
-            )
-            sent: dict[str, str] = {}
-
-            def capture(title: str, message: str, severity: str, **kwargs: object) -> list:
-                sent.update(severity=severity, message=message)
-                return []
-
-            with (
-                patch(
-                    "wsl_resource_guard.daemon.read_system_metrics",
-                    return_value=metrics(8.0, timestamp=1000),
-                ),
-                patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
-                patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
-            ):
-                notifier.return_value.send.side_effect = capture
-                sample(settings, notify=True)
-            self.assertEqual(sent["severity"], "recovery")
-            # 60 -> 880 (start of the normal streak); the confirmation hold
-            # up to 1000 is not part of the abnormal episode.
-            self.assertIn("약 13분 동안 지속됐습니다", sent["message"])
-
-    def test_recovery_without_recorded_start_claims_no_duration(self) -> None:
-        # State written before abnormal_since existed: the start is unknown.
-        with tempfile.TemporaryDirectory() as directory:
-            settings = Settings(state_dir=directory)
-            state_path = Path(directory) / "state.json"
-            state_path.write_text(
-                json.dumps(
-                    {
-                        "severity": "warning",
-                        "notified_severity": "warning",
-                        "notified_reasons": ["가용 RAM 3.5 GiB"],
-                        "reasons": ["가용 RAM 3.5 GiB"],
-                        "normal_since": 880,
-                        "condition_since": {},
-                        "metrics": metrics(12, timestamp=985).to_dict(),
-                    }
-                )
-            )
-            sent: dict[str, str] = {}
-
-            def capture(title: str, message: str, severity: str, **kwargs: object) -> list:
-                sent.update(severity=severity, message=message)
-                return []
-
-            with (
-                patch(
-                    "wsl_resource_guard.daemon.read_system_metrics",
-                    return_value=metrics(8.0, timestamp=1000),
-                ),
-                patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
-                patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
-            ):
-                notifier.return_value.send.side_effect = capture
-                sample(settings, notify=True)
-            self.assertEqual(sent["severity"], "recovery")
-            self.assertNotIn("동안 지속됐습니다", sent["message"])
-
-
-    def test_recovery_duration_excludes_the_two_minute_hold(self) -> None:
-        # Drives real ticks: 60 s critical, then normal until the 120 s hold ends.
-        with tempfile.TemporaryDirectory() as directory:
-            settings = Settings(state_dir=directory)
-            sent: list[tuple[str, str]] = []
-
-            def capture(title: str, message: str, severity: str, **kwargs: object) -> list:
-                sent.append((severity, message))
-                return []
-
-            with (
-                patch("wsl_resource_guard.daemon.read_disks", return_value=[]),
-                patch("wsl_resource_guard.daemon.build_snapshot", return_value=snapshot()),
-                patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None),
-                patch("wsl_resource_guard.daemon.Notifier") as notifier,
-                patch("wsl_resource_guard.daemon.read_system_metrics") as read_metrics,
-            ):
-                notifier.return_value.send.side_effect = capture
-                for tick in range(16):
-                    stamp = 1000 + tick * 15
-                    read_metrics.return_value = metrics(1.5 if tick < 4 else 8.0, timestamp=stamp)
-                    sample(settings, notify=True)
-            self.assertEqual([severity for severity, _ in sent], ["critical", "recovery"])
-            # 1000 -> 1060: the abnormal span, not the 120 s confirmation hold.
-            self.assertIn("약 1분 동안 지속됐습니다", sent[-1][1])
-            self.assertEqual(load_state(Path(directory) / "state.json")["abnormal_since"], 0.0)
+            append_history(path, _history_record(metrics(8.0, timestamp=old_ts), snapshot(), Evaluation("normal", [], [])), 14)
+            append_history(path, _history_record(metrics(8.0, timestamp=stamp), snapshot(), Evaluation("normal", [], [])), 14)
+            db_path = path / "history.db"
+            self.assertTrue(db_path.is_file())
+            self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+            rows = read_history(path, 0)
+            self.assertEqual([r["timestamp"] for r in rows], [stamp])
 
 
 class SampleLoggingTest(unittest.TestCase):
@@ -979,7 +830,7 @@ class IncidentHoldTests(unittest.TestCase):
                 plan = [(100, 3), (115, 3), (130, 3), (145, 6), (160, 3), (175, 3), (190, 3), (205, 3)]
                 for stamp, available in plan:
                     reader.return_value = metrics(available, timestamp=stamp)
-                    _, _, evaluation = sample(settings, notify=False, incident_mode=True)
+                    _, _, evaluation = sample(settings, incident_mode=True)
                     rows = read_store(Path(directory) / "incidents.json")["incidents"]
                     seen.append((stamp, evaluation.severity, [(r["id"], r["state"], r["revision"]) for r in rows]))
                 rows = read_store(Path(directory) / "incidents.json")["incidents"]
@@ -989,7 +840,7 @@ class IncidentHoldTests(unittest.TestCase):
                 # A real, sustained recovery still resolves the same incident.
                 for stamp in (220, 235, 250, 265):
                     reader.return_value = metrics(6, timestamp=stamp)
-                    sample(settings, notify=False, incident_mode=True)
+                    sample(settings, incident_mode=True)
                 rows = read_store(Path(directory) / "incidents.json")["incidents"]
                 self.assertEqual([r["state"] for r in rows], ["resolved"])
 

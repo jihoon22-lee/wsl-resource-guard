@@ -37,8 +37,8 @@ SEVERITY_RANK = {'normal': 0, 'warning': 1, 'critical': 2}
 _MIN_KEYS = ('mem_available_kib', 'swap_free_kib')
 _MAX_KEYS = ('swap_total_kib', 'psi_some_avg60', 'psi_full_avg60',
              'swap_in_mib_per_minute', 'swap_out_mib_per_minute')
-# vmmem is an external observation: keep the newest pair, never a maximum.
-_LATEST_KEYS = ('vmmem_bytes', 'vmmem_observed_at')
+# vmmem, host memory, and GPU are external observations: keep the newest pair, never a maximum.
+_LATEST_KEYS = ('vmmem_bytes', 'vmmem_observed_at', 'host_memory', 'gpu_summary')
 
 
 def _file_date(path: Path, prefix: str) -> object:
@@ -77,7 +77,12 @@ class _Budget:
 
 
 def iter_history(state_path: Path, since: float, fields: tuple | None = HISTORY_FIELDS):
-    """Stream finite timestamped rows in daily-file order under one deadline."""
+    """Stream finite timestamped rows from SQLite (or legacy daily JSONL) under one deadline."""
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        for record in OwnerHistoryDB(state_path).query_history(since):
+            yield {k: record.get(k) for k in fields} if fields is not None else record
+        return
     deadline = time.monotonic() + READ_SECONDS
     for path in _history_files(state_path, since):
         for record in _iter_records(path, deadline=deadline):
@@ -95,6 +100,14 @@ def read_history(state_path: Path, since: float, fields: tuple | None = HISTORY_
     """
     if limit is not None and not 1 <= limit <= max_records:
         raise ValueError('History limit is outside the supported range')
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        rows = OwnerHistoryDB(state_path).query_history(since, limit=limit, severity=severity)
+        if fields is not None:
+            rows = [{k: r.get(k) for k in fields} for r in rows]
+        if len(rows) > max_records or _encoded_size(rows) > max_bytes:
+            raise OSError(errno.EFBIG, 'History result exceeds output limit')
+        return rows
     rows = []
     size = 2
     for sequence, record in enumerate(iter_history(state_path, since, fields)):
@@ -377,9 +390,12 @@ def _iter_records(path: Path, *, deadline: float | None = None):
 
 
 def read_history_downsampled(state_path: Path, since: float, bucket_seconds: int) -> list[dict]:
-    """Aggregate streaming daily inputs, caching only bounded bucket results."""
+    """Aggregate streaming daily inputs or query indexed SQLite directly."""
     if bucket_seconds <= 0:
         return read_history(state_path, since)
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        return _check_result(OwnerHistoryDB(state_path).query_history(since, bucket_seconds=bucket_seconds))
     result: list[dict] = []
     budget = _Budget()
     deadline = time.monotonic() + READ_SECONDS
@@ -471,6 +487,9 @@ def memory_attribution(state_path: Path, since: float, bucket_seconds: int,
     absent from a sample counts as 0 there). The `top` projects by peak keep
     their own series; the rest fold into '기타'.
     """
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        return _check_result(OwnerHistoryDB(state_path).query_attribution(since, bucket_seconds, top=top))
     buckets: dict[int, dict] = {}
     budget = _Budget()
     step = bucket_seconds or 60
@@ -512,6 +531,9 @@ def session_history(state_path: Path, since: float, now: float | None = None,
     A session is identified by provider, root PID, and start minute (PIDs are
     reused). ended=True once it has not been sampled for active_gap seconds.
     """
+    from .storage import OwnerHistoryDB
+    if OwnerHistoryDB.exists(state_path):
+        return _check_result(OwnerHistoryDB(state_path).query_session_history(since, now=now, active_gap=active_gap))
     merged: dict[str, dict] = {}
     budget = _Budget()
     deadline = time.monotonic() + READ_SECONDS
