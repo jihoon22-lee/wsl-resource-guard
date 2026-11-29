@@ -12,11 +12,13 @@ from __future__ import annotations
 import base64
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import time
 
+from . import atomic
 from .disks import ProbeBusy, ProbeTimeout, bounded_probe, mount_table
 
 POWERSHELL_RELATIVE = 'Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -28,7 +30,7 @@ MAX_ROWS = 32
 INTEROP_RETRY_SECONDS = 0.5
 MAX_RETRY_SECONDS = 900
 _DRIVE_SOURCE = re.compile(r'^([A-Za-z]):\\?$')
-_DATA_KEYS = ('memory', 'vmmem', 'volumes', 'distros', 'wslconfig', 'processes', 'windows', 'distro', 'vhd_path')
+_DATA_KEYS = ('memory', 'vmmem', 'volumes', 'distros', 'wslconfig', 'processes', 'windows', 'distro', 'vhd_path', 'gpu', 'source')
 _STATUS_TEXT = {
     'unavailable': 'Windows interop 또는 PowerShell을 사용할 수 없습니다.',
     'timeout': f'Windows가 {HOST_TIMEOUT_SECONDS}초 안에 응답하지 않았습니다.',
@@ -279,15 +281,122 @@ def retry_interval(previous: dict, interval: float) -> float:
     return min(interval * 2 ** min(failures, 8), MAX_RETRY_SECONDS)
 
 
+def windows_agent_dir() -> Path | None:
+    """Locate the shared Windows companion agent directory if installed."""
+    override = os.environ.get('WRG_WINDOWS_AGENT_DIR', '').strip()
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.is_dir() else None
+    try:
+        c_mount = windows_mounts().get('C')
+    except (OSError, ValueError, IndexError):
+        return None
+    if not c_mount:
+        return None
+    users_dir = Path(c_mount) / 'Users'
+    try:
+        if not users_dir.is_dir():
+            return None
+        best: tuple[float, Path] | None = None
+        fallback_dir: Path | None = None
+        for entry in users_dir.iterdir():
+            if not entry.is_dir() or entry.name in ('Public', 'Default', 'Default User', 'All Users'):
+                continue
+            cand = entry / 'AppData' / 'Local' / 'wsl-resource-guard'
+            if not cand.is_dir():
+                continue
+            fallback_dir = fallback_dir or cand
+            snap = cand / 'host-snapshot.json'
+            if snap.is_file():
+                mtime = snap.stat().st_mtime
+                if best is None or mtime > best[0]:
+                    best = (mtime, cand)
+        return best[1] if best is not None else fallback_dir
+    except OSError:
+        return None
+
+
+def read_agent_snapshot(now: float, max_age: float = 120.0) -> dict | None:
+    """Read a fresh snapshot written by wrg-host-agent.exe; None if absent or stale."""
+    agent_dir = windows_agent_dir()
+    if agent_dir is None:
+        return None
+    snap_path = agent_dir / 'host-snapshot.json'
+    try:
+        raw_bytes = snap_path.read_bytes()
+        if len(raw_bytes) > MAX_OUTPUT_BYTES:
+            return None
+        raw = json.loads(raw_bytes.decode('utf-8-sig'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(raw, dict) or raw.get('schema') != HOST_SCHEMA:
+        return None
+    observed = raw.get('observed_at')
+    if type(observed) not in (int, float) or not (0 <= now - float(observed) <= max_age):
+        return None
+    try:
+        data = normalize(raw)
+    except (ValueError, TypeError, KeyError):
+        return None
+    mounts = windows_mounts()
+    for volume in data['volumes']:
+        volume['mounted'] = volume['id'][0] in mounts
+    data['distro'] = current_distro_name()
+    data['vhd_path'] = _existing_vhd_path(data, mounts)
+    if isinstance(raw.get('gpu'), dict):
+        data['gpu'] = raw['gpu']
+    data['source'] = 'windows-agent'
+    data['observed_at'] = float(observed)
+    return data
+
+
+def write_wsl_heartbeat(timestamp: float, severity: str, interval_seconds: int, distro: str = '') -> bool:
+    """Write wsl-heartbeat.json to the Windows companion agent directory (best-effort)."""
+    agent_dir = windows_agent_dir()
+    if agent_dir is None:
+        return False
+    payload = {
+        'schema': 1,
+        'timestamp': float(timestamp),
+        'distro': distro or current_distro_name(),
+        'severity': str(severity),
+        'interval_seconds': int(interval_seconds),
+    }
+    try:
+        atomic.write_json(agent_dir / 'wsl-heartbeat.json', payload, mode=0o644, compact=True, trailing_newline=True)
+        return True
+    except OSError:
+        return False
+
+
 def read_host_snapshot(previous: dict | None = None, interval: float = 60, force: bool = False,
                        now: float | None = None) -> dict:
-    """The host as Windows reports it, refreshed at most once per interval.
+    """The host as Windows reports it.
 
-    Any attempt, successful or not, waits a full interval before the next one,
-    so a broken interop path costs one PowerShell start per interval.
+    Reads fresh output from the native Windows Go agent (`wrg-host-agent.exe`) first (<1ms);
+    falls back to the bounded PowerShell bridge automatically if the agent is absent or stale.
     """
     now = time.time() if now is None else now
     previous = previous if isinstance(previous, dict) and previous.get('schema') == HOST_SCHEMA else {}
+    # Fast path: native Windows Go agent (never blocked by PowerShell retry backoff).
+    try:
+        agent_data = bounded_probe(
+            'host-agent',
+            lambda: read_agent_snapshot(now, max_age=max(90.0, interval * 2)),
+            timeout=4.0,
+        )
+    except (ProbeBusy, ProbeTimeout, OSError, ValueError):
+        agent_data = None
+    if isinstance(agent_data, dict):
+        return {
+            'schema': HOST_SCHEMA,
+            'status': 'ok',
+            'error': '',
+            'attempted_at': now,
+            'failures': 0,
+            **agent_data,
+        }
+
     attempted = previous.get('attempted_at')
     if (not force and type(attempted) in (int, float) and 0 < attempted <= now
             and now - attempted < retry_interval(previous, interval)):
@@ -297,6 +406,7 @@ def read_host_snapshot(previous: dict | None = None, interval: float = 60, force
     try:
         snapshot.update(bounded_probe('host-snapshot', _collect, timeout=HOST_TIMEOUT_SECONDS))
         snapshot['observed_at'] = now
+        snapshot['source'] = 'powershell-fallback'
         return snapshot
     except HostUnavailable:
         status, cause = 'unavailable', ''

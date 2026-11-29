@@ -925,6 +925,12 @@ def sample(settings: Settings, persist: bool = True,
     }
     if persist:
         save_state(state_path, next_state)
+        try:
+            from .hostbridge import write_wsl_heartbeat
+            distro_name = metrics.host.get("distro", "") if isinstance(metrics.host, dict) else ""
+            write_wsl_heartbeat(now, evaluation.severity, settings.interval_seconds, distro=str(distro_name or ""))
+        except Exception:
+            pass
         if incident_mode:
             from .incidents import DamagedStore, atomic_write, read_store, reconcile, set_damage_aside
             incident_path = settings.state_path / 'incidents.json'
