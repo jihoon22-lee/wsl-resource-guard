@@ -51,6 +51,13 @@ export function OverviewView() {
 
   const gpuDevices = m.gpu?.devices || host?.gpu?.devices || [];
   const primaryGpu = gpuDevices[0];
+  const gpuUtil = primaryGpu?.util_percent ?? primaryGpu?.utilization_percent ?? null;
+  const gpuUsedMiB =
+    primaryGpu?.memory_used_mib ??
+    (primaryGpu?.memory_used_bytes != null ? primaryGpu.memory_used_bytes / 1024 ** 2 : null);
+  const gpuTotalMiB =
+    primaryGpu?.memory_total_mib ??
+    (primaryGpu?.memory_total_bytes != null ? primaryGpu.memory_total_bytes / 1024 ** 2 : null);
 
   const winDisks = disks.filter((d) => d.kind === 'windows' && d.status === 'ok');
   const lowestDisk = winDisks.length
@@ -257,20 +264,16 @@ export function OverviewView() {
               {primaryGpu.temperature_c != null && <span class="mono kpi-sub">{primaryGpu.temperature_c}°C</span>}
             </div>
             <div class="kpi-value mono">
-              {primaryGpu.util_percent != null ? `${Math.round(primaryGpu.util_percent)}%` : '—'}{' '}
+              {gpuUtil != null ? `${Math.round(gpuUtil)}%` : '—'}{' '}
               <span class="kpi-unit">사용률</span>
             </div>
             <GaugeBar
-              percent={
-                primaryGpu.memory_total_mib && primaryGpu.memory_used_mib != null
-                  ? (primaryGpu.memory_used_mib / primaryGpu.memory_total_mib) * 100
-                  : primaryGpu.util_percent
-              }
+              percent={gpuTotalMiB && gpuUsedMiB != null ? (gpuUsedMiB / gpuTotalMiB) * 100 : gpuUtil}
               tone="accent"
               label="GPU VRAM"
             />
             <div class="kpi-foot mono">
-              VRAM {fmtMiB(primaryGpu.memory_used_mib)} / {fmtMiB(primaryGpu.memory_total_mib)}
+              VRAM {fmtMiB(gpuUsedMiB)} / {fmtMiB(gpuTotalMiB)}
             </div>
           </article>
         ) : (

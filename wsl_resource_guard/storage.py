@@ -33,7 +33,7 @@ def _ensure_regular_or_absent(path: Path) -> None:
         raise OSError(f'Storage path is not a regular file: {path.name}')
 
 
-def _open_db(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+def _open_db(path: Path, *, readonly: bool = False, wal: bool = True) -> sqlite3.Connection:
     _ensure_regular_or_absent(path)
     if readonly:
         if not path.exists():
@@ -41,8 +41,19 @@ def _open_db(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         uri = f'file:{path.as_posix()}?mode=ro'
         conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA busy_timeout = 5000')
-        return conn
+        try:
+            conn.execute('PRAGMA busy_timeout = 5000')
+            conn.execute('PRAGMA query_only = ON')
+            # Probe read access immediately: a WAL-mode DB on a read-only mount
+            # (e.g. systemd ProtectHome=read-only) raises OperationalError here.
+            conn.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone()
+            return conn
+        except sqlite3.OperationalError:
+            conn.close()
+            imm_uri = f'file:{path.as_posix()}?mode=ro&immutable=1'
+            conn = sqlite3.connect(imm_uri, uri=True, timeout=5.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            return conn
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -54,7 +65,7 @@ def _open_db(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             pass
     conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode = WAL')
+    conn.execute('PRAGMA journal_mode = WAL' if wal else 'PRAGMA journal_mode = DELETE')
     conn.execute('PRAGMA synchronous = NORMAL')
     conn.execute('PRAGMA busy_timeout = 5000')
     conn.execute('PRAGMA temp_store = MEMORY')
@@ -373,7 +384,9 @@ class OwnerHistoryDB:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('jsonl_imported', ?)", (str(time.time()),))
 
     def append_resource_sample(self, record: dict, retention_days: int) -> None:
-        conn = _open_db(self.path)
+        # DELETE journal mode keeps history.db a single file readable via O_RDONLY
+        # from systemd ProtectHome=read-only sandboxes without needing -shm writes.
+        conn = _open_db(self.path, wal=False)
         try:
             with conn:
                 self._init_schema(conn)
@@ -390,7 +403,7 @@ class OwnerHistoryDB:
         if not disks:
             return
         day = datetime.fromtimestamp(ts).astimezone().strftime('%Y-%m-%d')
-        conn = _open_db(self.path)
+        conn = _open_db(self.path, wal=False)
         try:
             with conn:
                 self._init_schema(conn)

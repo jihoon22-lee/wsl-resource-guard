@@ -116,6 +116,64 @@ class HybridStorageTests(unittest.TestCase):
             self.assertEqual(len(daily), 1)
             self.assertEqual(daily[0]['date'], '2026-06-15')
 
+    @unittest.skipIf(os.geteuid() == 0, 'Root bypasses directory 0500 read-only checks')
+    def test_owner_history_db_reads_on_readonly_directory(self):
+        import sqlite3
+        from wsl_resource_guard.storage import _open_db
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            now = 1_750_000_000.0
+            rec = daemon._history_record(_metrics(7.5, ts=now), _snapshot(), daemon.Evaluation('normal', [], []))
+            rec['sessions'] = [{
+                'provider': 'codex', 'root_pid': 77, 'root_name': 'codex',
+                'project': 'demo', 'age_seconds': 60.0, 'rss_kib': 512 * 1024,
+                'swap_kib': 0, 'mcp_count': 1, 'persistent': False,
+                'projects': [{'project': 'demo', 'rss_kib': 512 * 1024}],
+            }]
+            db = OwnerHistoryDB(state)
+            db.append_resource_sample(rec, retention_days=14)
+            db.append_disk_sample(now, [{
+                'id': 'C:', 'name': 'C:', 'kind': 'windows', 'status': 'ok',
+                'available_bytes': 100 * 2**30, 'total_bytes': 500 * 2**30,
+            }], retention_days=14)
+
+            # Confirm DELETE journal mode so history.db has no -wal/-shm sidecars.
+            check_conn = sqlite3.connect(str(db.path))
+            try:
+                mode = check_conn.execute('PRAGMA journal_mode').fetchone()[0]
+                self.assertEqual(str(mode).lower(), 'delete')
+            finally:
+                check_conn.close()
+
+            # Simulate systemd ProtectHome=read-only via chmod 0500 on directory & 0400 on file.
+            os.chmod(db.path, 0o400)
+            os.chmod(state, 0o500)
+            try:
+                self.assertEqual(len(db.query_history(now - 60)), 1)
+                self.assertEqual(db.query_attribution(now - 60, 60)['keys'], ['demo'])
+                self.assertEqual(len(db.query_session_history(now - 60, now=now + 60)), 1)
+                self.assertEqual(len(db.query_daily_disks(14)), 1)
+                self.assertEqual(len(db.query_recent_disks(now - 60)), 1)
+            finally:
+                os.chmod(state, 0o700)
+                os.chmod(db.path, 0o600)
+
+            # Also verify fallback when an existing WAL-mode DB sits on a read-only mount.
+            wal_conn = _open_db(db.path, wal=True)
+            try:
+                wal_conn.execute('SELECT COUNT(*) FROM resource_samples').fetchone()
+            finally:
+                wal_conn.close()
+            os.chmod(db.path, 0o400)
+            os.chmod(state, 0o500)
+            try:
+                self.assertEqual(len(db.query_history(now - 60)), 1)
+                self.assertEqual(len(db.query_recent_disks(now - 60)), 1)
+            finally:
+                os.chmod(state, 0o700)
+                os.chmod(db.path, 0o600)
+
     def test_controller_db_roundtrip_and_legacy_import(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
