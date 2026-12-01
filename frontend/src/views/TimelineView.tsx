@@ -92,7 +92,13 @@ export function TimelineView() {
   const domain: [number, number] = zoomRange || fullDomain;
 
   const hasHostHistory = samples.some((s) => s.metrics?.host_memory?.available_bytes != null);
-  const hasGpuHistory = samples.some((s) => s.metrics?.gpu_summary?.util_percent != null || s.metrics?.gpu_summary?.vram_used_mib != null);
+  const hasGpuHistory = samples.some(
+    (s) =>
+      s.metrics?.gpu_summary?.util_percent != null ||
+      s.metrics?.gpu_summary?.utilization_percent != null ||
+      s.metrics?.gpu_summary?.vram_used_mib != null ||
+      s.metrics?.gpu_summary?.used_bytes != null
+  );
 
   const ramSeries: SeriesDef[] = [
     {
@@ -162,7 +168,10 @@ export function TimelineView() {
           label: 'GPU 사용률 (%)',
           colorClass: 's-5',
           area: true,
-          points: samples.map((s) => ({ ts: s.timestamp, value: s.metrics?.gpu_summary?.util_percent ?? null })),
+          points: samples.map((s) => ({
+            ts: s.timestamp,
+            value: s.metrics?.gpu_summary?.util_percent ?? s.metrics?.gpu_summary?.utilization_percent ?? null,
+          })),
         },
       ]
     : [];

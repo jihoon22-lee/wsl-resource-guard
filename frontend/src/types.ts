@@ -71,8 +71,11 @@ export interface HostSnapshot {
 export interface GpuDevice {
   name: string;
   util_percent?: number | null;
+  utilization_percent?: number | null;
   memory_used_mib?: number | null;
   memory_total_mib?: number | null;
+  memory_used_bytes?: number | null;
+  memory_total_bytes?: number | null;
   temperature_c?: number | null;
 }
 
@@ -108,8 +111,11 @@ export interface MetricsData {
   };
   gpu_summary?: {
     util_percent?: number | null;
+    utilization_percent?: number | null;
     vram_used_mib?: number | null;
     vram_total_mib?: number | null;
+    used_bytes?: number | null;
+    total_bytes?: number | null;
     temperature_c?: number | null;
   };
 }
