@@ -47,6 +47,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.22'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: '0.12.23'
@@ -57,11 +60,19 @@ jobs:
           uv sync --locked --extra web --group dev --no-build --no-install-project --no-python-downloads --python "$(command -v python)"
           .venv/bin/python scripts/dependency_profiles.py
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - name: Build Preact frontend and test Windows Go agent
+        run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
+          cd frontend
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          cd ../windows-agent
+          go test ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$RUNNER_TEMP/wrg-host-agent.exe" ./cmd/wrg-host-agent
       - run: python -m playwright install --with-deps chromium webkit
       - run: |
-          node --check wsl_resource_guard/web/app.js
-          node --check wsl_resource_guard/web/investigate.js
-          node --check wsl_resource_guard/web/theme.js
           node --check wsl_resource_guard/web/sw.js
           node tests/worker_notifications.js
           shellcheck install-user.sh install-root.sh install-services.sh
@@ -72,7 +83,7 @@ jobs:
           python tests/browser_actionable.py --browser chromium
           python tests/browser_actionable.py --browser webkit
           python tests/browser_scale.py --iterations 1
-          python tests/gunicorn_transport.py -q
+          python tests/uvicorn_transport.py -q
       - name: Validate workflow syntax
         run: |
           curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"

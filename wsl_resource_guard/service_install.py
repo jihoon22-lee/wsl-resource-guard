@@ -32,7 +32,11 @@ UNITS = ('wrg-service-control.service', 'wrg-services-restore.service', 'wrg-web
 def package_payload(source: Path, include_web=False) -> dict[str, bytes]:
     files = {p.name: p.read_bytes() for p in sorted((source / 'wsl_resource_guard').glob('*.py'))}
     if include_web:
-        files.update({f'web/{p.name}': p.read_bytes() for p in (source / 'wsl_resource_guard/web').iterdir() if p.is_file()})
+        web_root = source / 'wsl_resource_guard/web'
+        for p in sorted(web_root.rglob('*')):
+            if p.is_file():
+                rel = p.relative_to(web_root).as_posix()
+                files[f'web/{rel}'] = p.read_bytes()
     with tempfile.TemporaryDirectory() as temporary:
         write_stamp(Path(temporary), source)
         files['BUILD.json'] = (Path(temporary) / 'BUILD.json').read_bytes()

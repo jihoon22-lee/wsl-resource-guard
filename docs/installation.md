@@ -4,8 +4,8 @@
 
 - Ubuntu on WSL2, systemd 및 cgroup v2 활성화, Python 3.11 이상
 - 사용자 guard: 사용자 systemd 세션과 `~/.local/bin` PATH
-- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능
-- Windows 관측: WSL Windows interop·PowerShell. Docker는 선택 사항
+- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능. 소스에서 설치 시 프론트엔드 빌드에 Node 20+·pnpm 필요(`install-services.sh`가 `wsl_resource_guard/web/dist/`가 없으면 자동 빌드)
+- Windows 관측: 선택적 Windows 동반 Go 에이전트(`windows-agent/install-windows.ps1`) 또는 WSL Windows interop·PowerShell. Docker는 선택 사항
 - Web Push: **시스템 Python**의 cryptography (`sudo apt install python3-cryptography`). 웹 가상환경에만 설치해서는 충분하지 않음
 
 배포본의 SHA256SUMS를 확인하고 프로젝트 전용 tar.gz를 풉니다. 체크섬은 파일 손상 확인이며 별도의 배포자 서명은 아닙니다.
@@ -45,6 +45,17 @@ wrg services
 9443의 다른 Serve 설정이나 Funnel, 태그가 지정된 장치는 사전 검사에서 거부합니다.
 설치 성공 후 loopback `/healthz`와 소유자 기기의 실제 Tailscale 웹 접근을 각각 확인하세요.
 loopback은 관리 API에 접근할 수 없습니다.
+
+### Windows 동반 에이전트 설치 (선택)
+
+Windows 호스트 상태를 PowerShell 없이 1ms 미만으로 수집하고 WSL VM 정지를 감시(N6)하려면 Windows PowerShell에서 다음을 실행합니다.
+
+```powershell
+# WSL에서 먼저 빌드한 경우: python3 scripts/build_all.py --windows-agent --output dist
+powershell -ExecutionPolicy Bypass -File windows-agent\install-windows.ps1 -BinaryPath dist\wrg-host-agent.exe
+```
+
+제거할 때는 `windows-agent\uninstall-windows.ps1`을 실행합니다. 에이전트가 없어도 WSL Guard는 기존 PowerShell 브리지로 자동 폴백합니다.
 
 ## 업데이트
 

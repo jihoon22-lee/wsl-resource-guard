@@ -24,7 +24,7 @@ ROOT_FILES = {'README.md', 'LICENSE', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGEL
               'install-root.sh', 'install-services.sh', '.github/workflows/checks.yml',
               '.github/workflows/release.yml', '.github/workflows/ci.yml',
               '.github/workflows/public-checks.yml', '.github/dependabot.yml'}
-PREFIXES = ('bin/', 'wsl_resource_guard/', 'config/', 'packaging/', 'tests/', 'scripts/')
+PREFIXES = ('bin/', 'wsl_resource_guard/', 'config/', 'packaging/', 'tests/', 'scripts/', 'frontend/', 'windows-agent/')
 DOCS = {'docs/installation.md', 'docs/usage.md', 'docs/configuration.md',
         'docs/architecture.md', 'docs/operations.md', 'docs/paseo.md',
         'docs/roadmap.md', 'docs/data-formats.md'}
@@ -49,7 +49,8 @@ def build(output: Path, ref='HEAD') -> Path:
         content[name] = subprocess.check_output(['git', '-C', str(ROOT), 'cat-file', 'blob', oid])
         modes[name] = 0o755 if mode == '100755' else 0o644
     for required in ('pyproject.toml', 'LICENSE', 'bin/wrg', 'install-services.sh',
-                     'wsl_resource_guard/web/app.js', 'uv.lock'):
+                     'frontend/package.json', 'wsl_resource_guard/web/sw.js',
+                     'windows-agent/go.mod', 'uv.lock'):
         if required not in content:
             raise ValueError('Missing archive file: ' + required)
     version = tomllib.loads(content['pyproject.toml'].decode())['project']['version']

@@ -1,5 +1,15 @@
 # 변경 기록
 
+## 0.4.0 — 2026-11-30
+
+- **프론트엔드 전면 재설계(Preact + `@preact/signals` + TypeScript + Vite)**: 기존 단일 파일 JS/CSS를 6개 통합 도메인(`#overview`·`#workloads`·`#services`·`#storage`·`#timeline`·`#settings`)과 56px 슬림 단일 헤더·모바일 하단 탭 바로 개편했습니다. 기존 해시 URL(`#top`·`#sessions`·`#mcp`·`#disks`·`#history`·`#alerts`·`#audit`)은 자동으로 새 경로로 리다이렉트합니다. 인라인 `style=` 없는 엄격한 CSP(`style-src 'self'; script-src 'self'`)를 유지하며 라이트·다크·웜·시스템 테마와 모바일 390px 레이아웃을 검수했습니다.
+- **시계열 그래프 및 조사 화면 강화**: 가용 RAM(WSL+Windows 호스트 겹쳐보기)·PSI·Swap·GPU·프로젝트별 메모리 점유 그래프가 동일한 X축 시간 도메인·동기화 크로스헤어·Warning/Critical 기준 점선·15% Y축 여유 공간·드래그 확대를 지원합니다. 대상 상세(`#target`)에 구성 실행 파일과 하위 프로세스 트리(RSS 상위 32개)를 추가했고, SIGTERM 이후 남아 있는 검증된 프로세스에 대한 2단계 확인 강제 종료(`SIGKILL`, `action-escalate`)를 추가했습니다.
+- **Starlette + uvicorn 순수 ASGI 웹 런타임**: Flask + Gunicorn을 Starlette + uvicorn으로 전환하고 비동기 Unix 소켓 IPC(`async_request_control`)를 도입했습니다. 2슬롯/50초 제한 없는 멀티탭 SSE(`/api/stream?metrics=1`)와 컨테이너 선택 가능한 실시간 로그 스트리밍(`/api/services/{id}/logs/stream`)을 지원합니다. 로컬 `/healthz`는 전용 최소 loopback 앱으로 격리하고 대시보드는 0700 Unix 소켓만 허용합니다.
+- **하이브리드 SQLite WAL 저장소 및 상주 `owner-worker`**: 시계열 이력(`history.db`: 자원·호스트/GPU 수치 요약·세션·디스크)과 컨트롤러 기록(`controller.db`: 서비스 메모리·감사 로그)을 Python 표준 라이브러리 `sqlite3` WAL 모드로 전환했습니다. 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`·`service-memory-*.jsonl`·`audit.jsonl`을 1회 자동 임포트하며 원본은 백업으로 보존합니다. `owner-worker`는 호출마다 프로세스를 띄우던 방식에서 권한 강등 상주 프로세스(`ResidentOwnerWorker`)로 전환했습니다.
+- **확장된 웹 제어 경계**: 여러 임계값·야간 억제(`alert_quiet_hours`)·주간 리포트(`weekly_report_*`)·드라이브별 기준(`[disk_thresholds.<문자>]`)을 한 번에 편집해 `SIGHUP`으로 즉시 반영하는 일괄 설정(`config-batch`), 서비스 이름·URL 수정(`service-update`), 푸시 기기 목록 조회·개별 테스트·개별 삭제(`push-devices`·`push-test-device`·`push-delete`, 원시 endpoint/키 비노출)를 추가했습니다. 알림 채널 끄기, 호스트 경보 `0` 비활성화, Tailscale 중지는 계속 터미널 전용으로 제한합니다.
+- **경보 정책 단일화 및 N10/N11 해결**: 구형 `notify=True` 경로와 `wrg once --notify`를 제거하고 `Incidents` 중심으로 단일화했습니다(7일 원인 집계 `reasons_7d`, 30분/1시간/4시간/8시간 유예). Critical 기준 부근 재상승 억제(N10 히스테리시스 + `critical_reminder_seconds` 내 재상승 억제)와 Windows 호스트 관측 불가 10분 지속 경보(N11)를 추가했습니다.
+- **Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`) 및 WSL 감시기(N6)**: 외부 의존성 없는 Go 단일 바이너리가 Win32 API(`GlobalMemoryStatusEx`·`GetDiskFreeSpaceExW`·`Toolhelp32`·`GetProcessMemoryInfo`)로 호스트 스냅샷을 15초마다 기록합니다. `hostbridge.py`는 신선한 에이전트 스냅샷을 우선 읽어 PowerShell 기동 비용을 없애고, 미설치/오래된 경우 기존 PowerShell 경로로 자동 폴백합니다. WSL `wsl-heartbeat.json`이 일정 시간 끊기면(절전·재개 유예 적용) Windows 토스트 및 선택적 Discord/Webhook 알림을 보냅니다(`windows-agent/install-windows.ps1` 제공).
+
 ## 0.3.0 — 2026-11-16
 
 - 값을 지금 읽을 수 없는 경보(연결이 끊긴 드라이브, 응답하지 않는 Windows)는 Critical이어도 Warning 재알림 간격으로만 다시 알립니다. 이전에는 같은 옛 값을 Critical 간격(기본 15분)마다 반복했습니다. 다시 읽을 수 있게 되면 바로 알리고 원래 간격으로 돌아갑니다.

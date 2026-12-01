@@ -5,14 +5,13 @@ WSL2의 메모리·swap·PSI·디스크와 LLM/MCP 프로세스를 감시하고,
 
 ## 주요 기능
 
-- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 이력, 드라이브별 디스크 경보 기준
-- Windows 호스트의 물리 메모리·커밋·페이지 파일·WSL VM 점유·`.wslconfig` 한도 관측과 호스트 메모리 부족 경보
-- CPU·IO 압력과 GPU 메모리 표시
-- Codex, Claude, OpenCode, Gemini, Aider, Devin, Antigravity 세션 및 MCP 프로세스 분류
-- 기존 systemd·Docker Compose 서비스 등록, 실행 상태와 자동 실행의 독립 제어
-- 소유자만 접근하는 Tailscale 웹 대시보드, PC·모바일 화면
-- 푸시·Gmail에서 경보별 원인·실제 작업·공유 범위로 이동하고 영향 확인 후 개별 조치
-- Windows 알림, Gmail·Discord·범용 webhook, 선택적 Web Push 및 주간 보고서
+- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 SQLite WAL 이력(`history.db`), 드라이브별 디스크 경보 기준
+- Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`, 미설치 시 PowerShell 자동 폴백)를 통한 호스트 물리 메모리·커밋·vmmem·GPU 관측 및 WSL 하트비트 감시(N6)
+- Codex, Claude, OpenCode, Gemini, Aider, Devin, Antigravity 세션·MCP 프로세스 분류, 하위 프로세스 트리 조사 및 2단계 확인 종료(`SIGTERM` → 선택적 `SIGKILL`)
+- 기존 systemd·Docker Compose 서비스 등록, 이름·URL 편집, 실행 상태·자동 실행 독립 제어, 컨테이너별 실시간 SSE 로그 스트리밍
+- 소유자만 접근하는 Tailscale 순수 ASGI(Starlette + uvicorn) 웹 대시보드 — Preact + TypeScript + Vite 6도메인 UI, 멀티탭 실시간 SSE, 동기화 시계열 차트, 라이트/다크/웜 테마
+- 임계값·야간 억제·주간 리포트·드라이브별 기준 일괄 편집 및 `SIGHUP` 즉시 반영, 푸시 기기 개별 테스트·삭제
+- Incidents 단일 경보 모델(N10 히스테리시스·N11 호스트 관측 불가 경보), Windows 알림·Gmail·Discord·범용 webhook·Web Push 및 주간 보고서
 
 ## 시작하기
 
@@ -55,11 +54,11 @@ PSI 미관측은 실제 0과 구분합니다. 이전 버전이 0으로 남긴 �
 GitHub Actions의 fixture 검증과 실제 WSL 설치 검증은 별도입니다.
 Paseo 연결 검사는 npm 0.12.x·기본 home·loopback TCP를 대상으로 하며, 릴레이 왕복 성공과 모바일 단말 접속은 구분합니다. 기존 실행 주체에서 시스템 서비스로 전환할 때에는 작업 중단과 재연결이 필요합니다.
 pidfd 미지원 환경에서는 세션 종료 기능을 사용할 수 없습니다. 시스템 guard의 사용자 지정 상태 경로는 소유자 HOME 아래 정규 디렉터리로 제한됩니다.
-개발 경로는 하나를 사용하며 기존 실행 사본은 설치기가 관리합니다. 의존성은 `pyproject.toml`과 `uv.lock`에서 관리합니다.
-설정은 한 건씩 적용하며 오래된 요청의 결과는 보관되지 않을 수 있습니다. 서비스 500개·세션 2,000개 규모에서는 정렬·렌더링이 느릴 수 있습니다.
-PC나 WSL이 꺼져 있으면 알림을 보낼 수 없으며 외부 상시 감시는 없습니다.
+개발 경로는 하나를 사용하며 기존 실행 사본은 설치기가 관리합니다. 의존성은 `pyproject.toml`과 `uv.lock`, 프론트엔드는 `frontend/pnpm-lock.yaml`에서 관리합니다.
+웹 설정은 일괄 변경 요청을 `SIGHUP`으로 즉시 반영하며, 알림 채널 끄기·호스트 경보 `0` 비활성화·Tailscale 중지는 PC 터미널 전용으로 유지합니다.
+PC 자체가 꺼져 있으면 알림을 보낼 수 없으며 외부 상시 감시는 없습니다. WSL VM이 정지한 경우에는 Windows 동반 에이전트(`wrg-host-agent.exe`)를 설치해 두면 절전·재개 유예 이후 Windows 토스트 및 선택적 Discord/Webhook으로 알립니다.
 
-Windows 호스트 상태는 WSL 안에서 PowerShell을 주기마다 한 번 실행해 얻습니다(기본 60초, 한 번에 1~3초). 호스트 메모리 경보는 모의 값으로 표본 → 사건 → 전달 경로만 확인했으며, 실제 Windows 메모리 부족 상황에서의 발생과 수신은 확인하지 못했습니다. interop이 PowerShell을 기동하지 못하는 일이 간헐적으로 있고(실측 9회 중 1회, 원인 미확인), 한 번 다시 시도한 뒤에도 실패하면 마지막 관측값과 사유를 표시합니다. 호스트를 관측하지 못하는 동안에는 호스트 경보를 새로 내거나 회복으로 닫지 않으며, 관측 불가 자체를 알리는 경보는 없습니다(화면과 `wrg status`에 표시). 기본 이름(`ext4.vhdx`)이 아닌 가상 디스크는 `wsl_vhd_path`로 지정해야 합니다. GPU 값은 `nvidia-smi`가 있을 때만 표시합니다.
+Windows 호스트 상태는 네이티브 Go 에이전트(`wrg-host-agent.exe`)가 실행 중이면 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`에서 1ms 미만으로 읽고, 에이전트가 없거나 오래된 경우 기존 PowerShell 브리지로 자동 폴백합니다. 호스트 관측 불가가 10분 이상 이어지면(이전에 관측됐거나 일시적 실패 시) 경고 사건(N11)을 생성합니다. 기본 이름(`ext4.vhdx`)이 아닌 가상 디스크는 `wsl_vhd_path`로 지정해야 합니다. GPU 값은 `nvidia-smi`가 있을 때만 표시합니다. 서명되지 않은 로컬 빌드 `wrg-host-agent.exe`는 Windows Defender/SmartScreen 정책에 따라 사용자 허용이 필요할 수 있습니다.
 
 부팅 복구는 `wrg-services-restore.service` 하나가 등록 정보의 자동 실행 설정대로 수행합니다. 외부 진입점(예: Windows 로그온 작업)은 앱 목록 없이 이 unit을 시작하며, 로그온 트리거는 로그인 전 무인 기동이 아닙니다. PC·WSL 전체 재부팅을 통한 복구는 실증하지 않았습니다.
 
