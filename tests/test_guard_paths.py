@@ -69,6 +69,23 @@ class GuardPathTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard_install.render_unit(root / 'packaging/wsl-resource-guard.service', self.owner)
 
+    def test_windows_agent_dir_is_appended_as_optional_readwrite_path(self):
+        root = Path(__file__).resolve().parents[1]
+        agent_dir = Path('/mnt/c/Users/USER/AppData/Local/wsl-resource-guard')
+        unit = guard_install.render_unit(
+            root / 'packaging/wsl-resource-guard.service',
+            self.owner,
+            self.home / '.local/state/wsl-resource-guard',
+            windows_agent_dir=agent_dir,
+        )
+        self.assertIn('"-/mnt/c/Users/USER/AppData/Local/wsl-resource-guard"', unit)
+        plain = guard_install.render_unit(
+            root / 'packaging/wsl-resource-guard.service',
+            self.owner,
+            self.home / '.local/state/wsl-resource-guard',
+        )
+        self.assertNotIn('"-/mnt/c/', plain)
+
     def test_missing_or_malformed_config_is_not_silently_replaced(self):
         self.config.write_text('invalid = [')
         with self.assertRaises(ValueError):
