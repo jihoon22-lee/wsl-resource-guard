@@ -26,7 +26,31 @@ UNIT = 'wsl-resource-guard.service'
 BACKUP_ROOT = Path('/var/backups/wrg-guard')
 
 
-def render_unit(template: Path, owner, state_path: Path | None = None) -> str:
+def _detect_windows_agent_dir() -> Path | None:
+    """Return the validated Windows companion agent directory if mounted, else None."""
+    try:
+        from .hostbridge import windows_agent_dir
+        path = windows_agent_dir()
+    except Exception:
+        return None
+    if path is None or not path.is_absolute():
+        return None
+    try:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        systemd_escape(str(path))
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def render_unit(
+    template: Path,
+    owner,
+    state_path: Path | None = None,
+    windows_agent_dir: Path | None = None,
+) -> str:
     state = state_path or Path(owner.pw_dir) / '.local/state/wsl-resource-guard'
     values = {'@OWNER@': owner.pw_name, '@GROUP@': grp.getgrgid(owner.pw_gid).gr_name,
               '@HOME@': owner.pw_dir, '@HOME_PATH@': owner.pw_dir, '@STATE@': str(state)}
@@ -36,6 +60,9 @@ def render_unit(template: Path, owner, state_path: Path | None = None) -> str:
         quoted = line.partition('=')[0] not in ('WorkingDirectory', 'ConditionPathIsDirectory', 'User', 'Group')
         line = re.sub('|'.join(map(re.escape, values)),
                       lambda match: systemd_escape(values[match[0]], command=command, quoted=quoted), line)
+        if windows_agent_dir is not None and line.startswith('ReadWritePaths='):
+            escaped = systemd_escape(str(windows_agent_dir), command=False, quoted=True)
+            line = f'{line} "-{escaped}"'
         lines.append(line)
     return '\n'.join(lines) + '\n'
 
@@ -234,7 +261,13 @@ def _install_preflighted(owner, system: bool):
     launcher = (SOURCE / 'bin/wrg').read_bytes()
     config = (SOURCE / 'config/config.toml').read_bytes()
     opencode = render_unit(SOURCE / 'packaging/opencode-web.service', owner).encode()
-    unit = render_unit(SOURCE / ('packaging/wsl-resource-guard.service' if system else 'packaging/wsl-resource-guard.user.service'), owner, state_path).encode()
+    win_agent = _detect_windows_agent_dir() if system else None
+    unit = render_unit(
+        SOURCE / ('packaging/wsl-resource-guard.service' if system else 'packaging/wsl-resource-guard.user.service'),
+        owner,
+        state_path,
+        windows_agent_dir=win_agent,
+    ).encode()
     user_state = unit_state(UNIT, owner)
     system_state = unit_state(UNIT) if system else None
     if system:
