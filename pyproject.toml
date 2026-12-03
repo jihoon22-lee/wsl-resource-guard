@@ -17,7 +17,7 @@ start-directory = "tests"
 web = ["starlette>=1.3.1,<2", "uvicorn>=0.34,<1"]
 
 [dependency-groups]
-dev = ["playwright==1.64.0", "cryptography>=50.0.2,<51", "pip-audit>=2.9,<3", "PyYAML>=6,<7", "httpx>=0.28,<1"]
+dev = ["playwright==1.65.2", "cryptography>=50.0.2,<51", "pip-audit>=2.9,<3", "PyYAML>=6,<7", "httpx>=0.28,<1"]
 
 [tool.uv]
 package = false
