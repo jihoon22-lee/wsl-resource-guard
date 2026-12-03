@@ -28,6 +28,7 @@ func CollectGPU(ctx context.Context) *snapshot.GPUSnapshot {
 		"--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
 		"--format=csv,noheader,nounits",
 	)
+	configureGPUCommand(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

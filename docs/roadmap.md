@@ -15,5 +15,7 @@
 | D6 | 컨트롤러/소유자 worker의 Go 전환 필요성 평가 (v0.4.0의 상주 `ResidentOwnerWorker` + SQLite WAL + Starlette/uvicorn 운영 실측 이후 판단) | 보류 |
 | W1 | `wrg-host-agent.exe` Windows 코드 서명 및 자동 업데이트 절차 | 검토 예정 |
 | W2 | 실제 Windows 메모리 부족 상황 및 전체 PC 재부팅 시나리오의 종단간 실증 | 운영 관찰 |
+| W3 | Windows 에이전트가 UTF-8 BOM이 있는 설정도 읽도록 하고 설정 해석 실패를 알림 | 미해결 |
+| W4 | GPU 숫자 필드에 `NaN` 등 유한하지 않은 값이 들어와도 나머지 호스트 스냅샷을 기록 | 미해결 |
 
 구성요소 사이의 계약 기준은 [저장 형식과 컨트롤러 요청](data-formats.md)입니다.

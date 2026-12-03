@@ -32,6 +32,7 @@ var (
 )
 
 const (
+	createNoWindow                 = 0x08000000 // Win32 CREATE_NO_WINDOW
 	driveFixed                     = 3
 	th32csSnapProcess              = 0x00000002
 	processQueryLimitedInformation = 0x1000
@@ -249,6 +250,10 @@ func readProcMem(pid uint32) (uint64, uint64, bool) {
 		return 0, 0, false
 	}
 	return uint64(pmc.WorkingSetSize), uint64(pmc.PrivateUsage), true
+}
+
+func configureGPUCommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 }
 
 func runWSLList(ctx context.Context) string {
