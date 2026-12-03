@@ -4,6 +4,7 @@ package collector
 
 import (
 	"context"
+	"os/exec"
 	"time"
 
 	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/snapshot"
@@ -14,6 +15,8 @@ type CachedSlow struct {
 	WSLList string
 	Lxss    []snapshot.LxssEntry
 }
+
+func configureGPUCommand(_ *exec.Cmd) {}
 
 func Collect(ctx context.Context, _ *CachedSlow) (*snapshot.Payload, error) {
 	now := time.Now()

@@ -1,5 +1,9 @@
 # 변경 기록
 
+## 미출시
+
+- Windows 호스트 에이전트가 GPU 상태를 조회할 때 `nvidia-smi.exe`의 콘솔 창이 열려 입력 포커스를 가져가던 문제를 수정했습니다.
+
 ## 0.4.0 — 2026-11-30
 
 - **프론트엔드 전면 재설계(Preact + `@preact/signals` + TypeScript + Vite)**: 기존 단일 파일 JS/CSS를 6개 통합 도메인(`#overview`·`#workloads`·`#services`·`#storage`·`#timeline`·`#settings`)과 56px 슬림 단일 헤더·모바일 하단 탭 바로 개편했습니다. 기존 해시 URL(`#top`·`#sessions`·`#mcp`·`#disks`·`#history`·`#alerts`·`#audit`)은 자동으로 새 경로로 리다이렉트합니다. 인라인 `style=` 없는 엄격한 CSP(`style-src 'self'; script-src 'self'`)를 유지하며 라이트·다크·웜·시스템 테마와 모바일 390px 레이아웃을 검수했습니다.
