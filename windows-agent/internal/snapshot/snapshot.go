@@ -106,7 +106,3 @@ func WriteAtomic(path string, value any) error {
 func U64Ptr(v uint64) *uint64 {
 	return &v
 }
-
-func F64Ptr(v float64) *float64 {
-	return &v
-}

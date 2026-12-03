@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -45,9 +46,17 @@ func loadConfig(path string) AgentConfig {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("cannot read agent configuration: %v; using defaults", err)
+		}
 		return cfg
 	}
-	_ = json.Unmarshal(raw, &cfg)
+	parsed := cfg
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}), &parsed); err != nil {
+		log.Print("invalid agent configuration; using defaults")
+		return cfg
+	}
+	cfg = parsed
 	if cfg.IntervalSeconds < 5 {
 		cfg.IntervalSeconds = 5
 	}

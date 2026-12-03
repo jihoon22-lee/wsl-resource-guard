@@ -83,6 +83,16 @@ jobs:
           python scripts/release.py verify dist/*.tar.gz
           cd dist
           sha256sum -c SHA256SUMS
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build the Windows AMD64 agent from the checked release commit
+        run: |
+          python3 scripts/build_all.py --windows-agent --output dist
+          cd dist
+          sha256sum wrg-host-agent.exe >> SHA256SUMS
+          sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
@@ -130,9 +140,9 @@ jobs:
         run: |
           test "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)" = "$RELEASE_SHA"
           cd dist
-          gh release create "$RELEASE_TAG" ./*.tar.gz SHA256SUMS --verify-tag --generate-notes
+          gh release create "$RELEASE_TAG" ./*.tar.gz wrg-host-agent.exe SHA256SUMS --verify-tag --generate-notes
           mkdir "$RUNNER_TEMP/download-check"
-          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/download-check" --pattern '*.tar.gz' --pattern SHA256SUMS
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/download-check" --pattern '*.tar.gz' --pattern wrg-host-agent.exe --pattern SHA256SUMS
           cd "$RUNNER_TEMP/download-check"
           sha256sum -c SHA256SUMS
           cmp SHA256SUMS "$GITHUB_WORKSPACE/dist/SHA256SUMS"

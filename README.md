@@ -60,8 +60,6 @@ PC 자체가 꺼져 있으면 알림을 보낼 수 없으며 외부 상시 감�
 
 Windows 호스트 상태는 네이티브 Go 에이전트(`wrg-host-agent.exe`)가 실행 중이면 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`에서 1ms 미만으로 읽고, 에이전트가 없거나 오래된 경우 기존 PowerShell 브리지로 자동 폴백합니다. 호스트 관측 불가가 10분 이상 이어지면(이전에 관측됐거나 일시적 실패 시) 경고 사건(N11)을 생성합니다. 기본 이름(`ext4.vhdx`)이 아닌 가상 디스크는 `wsl_vhd_path`로 지정해야 합니다. GPU 값은 `nvidia-smi`가 있을 때만 표시합니다. 서명되지 않은 로컬 빌드 `wrg-host-agent.exe`는 Windows Defender/SmartScreen 정책에 따라 사용자 허용이 필요할 수 있습니다.
 
-Windows 에이전트의 `agent-config.json`은 BOM 없는 UTF-8로 저장해야 합니다. Windows PowerShell 5.1 설치기가 작성한 UTF-8 BOM이 남아 있으면 수집 주기와 감시기 설정이 기본값으로 적용됩니다. GPU 숫자 필드의 `N/A`는 미제공 값으로 처리하지만, `NaN`이 들어오면 해당 주기의 호스트 스냅샷 전체를 기록하지 못합니다.
-
 부팅 복구는 `wrg-services-restore.service` 하나가 등록 정보의 자동 실행 설정대로 수행합니다. 외부 진입점(예: Windows 로그온 작업)은 앱 목록 없이 이 unit을 시작하며, 로그온 트리거는 로그인 전 무인 기동이 아닙니다. PC·WSL 전체 재부팅을 통한 복구는 실증하지 않았습니다.
 
 Codex 앱 서버 같은 공용 실행기를 개별 대화로 취급하지 않습니다. 대화 제목은 명시적 작업 ID와 로컬 메타데이터가 연결될 때만 표시하며, 제공되지 않은 제목·활동·저장/재개 가능성은 미확인으로 남깁니다. 공용 서버 전체 종료는 일반 세션 조치에서 차단합니다. 0.2.4 운영 확인에서 Gmail과 Android Chrome의 실제 알림 수신을 확인했으며, Chrome은 휴대전화 홈 화면에서도 일반 우선순위 푸시를 받았습니다. 같은 휴대전화의 Samsung Internet은 알림 허용·재등록 후에도 미수신이어서 원인을 확정하지 못했습니다. 절전·네트워크 전환과 다른 단말 환경은 별도 확인이 필요합니다.

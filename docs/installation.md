@@ -51,9 +51,11 @@ loopback은 관리 API에 접근할 수 없습니다.
 Windows 호스트 상태를 PowerShell 없이 1ms 미만으로 수집하고 WSL VM 정지를 감시(N6)하려면 Windows PowerShell에서 다음을 실행합니다.
 
 ```powershell
-# WSL에서 먼저 빌드한 경우: python3 scripts/build_all.py --windows-agent --output dist
-powershell -ExecutionPolicy Bypass -File windows-agent\install-windows.ps1 -BinaryPath dist\wrg-host-agent.exe
+# 릴리스의 Windows x64 실행 파일도 SHA256SUMS로 확인한 뒤 소스 디렉터리에서 실행합니다.
+powershell -ExecutionPolicy Bypass -File windows-agent\install-windows.ps1 -BinaryPath ..\wrg-host-agent.exe
 ```
+
+직접 빌드할 때는 WSL에서 `python3 scripts/build_all.py --windows-agent --output dist`를 실행하고 `-BinaryPath`에 해당 실행 파일을 지정합니다.
 
 제거할 때는 `windows-agent\uninstall-windows.ps1`을 실행합니다. 에이전트가 없어도 WSL Guard는 기존 PowerShell 브리지로 자동 폴백합니다.
 

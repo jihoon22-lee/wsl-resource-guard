@@ -51,7 +51,7 @@ func postJSON(ctx context.Context, url string, payload map[string]any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "wrg-host-agent/0.4.0")
+	req.Header.Set("User-Agent", "wrg-host-agent/0.4.1")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
