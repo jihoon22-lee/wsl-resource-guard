@@ -3,6 +3,7 @@ package collector
 import (
 	"bytes"
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/snapshot"
 )
 
-const AgentVersion = "0.4.0"
+const AgentVersion = "0.4.1"
 
 // CollectGPU queries nvidia-smi if available on the host; returns nil when no NVIDIA GPU is present.
 func CollectGPU(ctx context.Context) *snapshot.GPUSnapshot {
@@ -44,25 +45,26 @@ func CollectGPU(ctx context.Context) *snapshot.GPUSnapshot {
 		if len(parts) < 5 {
 			continue
 		}
-		dev := snapshot.GPUDevice{Name: strings.TrimSpace(parts[0])}
-		if v, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil {
-			dev.UtilPercent = snapshot.F64Ptr(v)
-		}
-		if v, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64); err == nil {
-			dev.MemoryUsedMiB = snapshot.F64Ptr(v)
-		}
-		if v, err := strconv.ParseFloat(strings.TrimSpace(parts[3]), 64); err == nil {
-			dev.MemoryTotalMiB = snapshot.F64Ptr(v)
-		}
-		if v, err := strconv.ParseFloat(strings.TrimSpace(parts[4]), 64); err == nil {
-			dev.TemperatureC = snapshot.F64Ptr(v)
-		}
-		devices = append(devices, dev)
+		devices = append(devices, snapshot.GPUDevice{
+			Name:           strings.TrimSpace(parts[0]),
+			UtilPercent:    gpuNumber(parts[1]),
+			MemoryUsedMiB:  gpuNumber(parts[2]),
+			MemoryTotalMiB: gpuNumber(parts[3]),
+			TemperatureC:   gpuNumber(parts[4]),
+		})
 	}
 	if len(devices) == 0 {
 		return nil
 	}
 	return &snapshot.GPUSnapshot{Status: "ok", Devices: devices}
+}
+
+func gpuNumber(field string) *float64 {
+	value, err := strconv.ParseFloat(strings.TrimSpace(field), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	return &value
 }
 
 // ReadWSLConfig reads up to 200 lines of ~/.wslconfig from userProfile if present.

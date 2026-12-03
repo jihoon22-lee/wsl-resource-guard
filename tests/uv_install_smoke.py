@@ -37,8 +37,9 @@ def main():
         assert not (root / 'must-not-exist.log').exists()
         for environment in (old, new):
             assert (environment / 'bin/uvicorn').read_text().splitlines()[0] == f'#!{environment}/bin/python'
-            packages = json.loads(subprocess.check_output([str(environment/'bin/python'), '-c',
+            installed = json.loads(subprocess.check_output([str(environment/'bin/python'), '-c',
                 'import importlib.metadata as m,json; print(json.dumps({d.metadata["Name"].lower():d.version for d in m.distributions()}))'], text=True))
+            packages = {re.sub(r'[-_.]+', '-', name): version for name, version in installed.items()}
             assert packages['starlette'] == versions['starlette']
             assert packages['uvicorn'] == versions['uvicorn']
             assert 'playwright' not in packages and 'pip-audit' not in packages
