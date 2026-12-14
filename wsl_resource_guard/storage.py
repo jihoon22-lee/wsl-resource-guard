@@ -1,7 +1,9 @@
-"""Hybrid SQLite (WAL) time-series and audit storage with automatic JSONL import.
+"""Hybrid SQLite time-series and audit storage with automatic JSONL import.
 
 Uses Python's built-in sqlite3 (zero external dependencies). Small hot hand-off
 files (state.json, incidents.json, delivery.json) remain atomic JSON.
+history.db uses DELETE journal mode so systemd ProtectHome=read-only sandboxes
+can read it without creating -shm sidecars; controller.db uses WAL mode.
 """
 from __future__ import annotations
 
@@ -50,6 +52,10 @@ def _open_db(path: Path, *, readonly: bool = False, wal: bool = True) -> sqlite3
             return conn
         except sqlite3.OperationalError:
             conn.close()
+            # Only use immutable=1 when the directory is genuinely read-only (e.g. ProtectHome=read-only)
+            # and a legacy -wal sidecar prevented normal ro open; never bypass locking on writable dirs.
+            if os.access(path.parent, os.W_OK):
+                raise
             imm_uri = f'file:{path.as_posix()}?mode=ro&immutable=1'
             conn = sqlite3.connect(imm_uri, uri=True, timeout=5.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -65,7 +71,14 @@ def _open_db(path: Path, *, readonly: bool = False, wal: bool = True) -> sqlite3
             pass
     conn = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA journal_mode = WAL' if wal else 'PRAGMA journal_mode = DELETE')
+    if not wal:
+        # Flush and drop any leftover -wal/-shm sidecars from older versions so ro opens never need immutable=1.
+        cur_mode = (conn.execute('PRAGMA journal_mode').fetchone() or ('',))[0]
+        if str(cur_mode).lower() == 'wal':
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            conn.execute('PRAGMA journal_mode = DELETE')
+    else:
+        conn.execute('PRAGMA journal_mode = WAL')
     conn.execute('PRAGMA synchronous = NORMAL')
     conn.execute('PRAGMA busy_timeout = 5000')
     conn.execute('PRAGMA temp_store = MEMORY')
@@ -199,11 +212,27 @@ def _row_to_history_record(row: sqlite3.Row) -> dict:
 
 
 class OwnerHistoryDB:
-    """Owner-side SQLite WAL database for resource, session, host/GPU, and disk history."""
+    """Owner-side SQLite (DELETE journal mode) database for resource, session, host/GPU, and disk history."""
+
+    _ready_paths: set[tuple[str, int]] = set()
 
     def __init__(self, state_path: Path):
         self.state_path = Path(state_path)
         self.path = self.state_path / HISTORY_DB_NAME
+
+    def _ensure_ready(self, conn: sqlite3.Connection) -> None:
+        try:
+            key = (str(self.path.resolve()), self.path.stat().st_ino)
+        except OSError:
+            key = None
+        if key is not None and key in self._ready_paths:
+            return
+        self._init_schema(conn)
+        self._import_legacy_if_needed(conn)
+        if key is not None:
+            if len(self._ready_paths) > 128:
+                self._ready_paths.clear()
+            self._ready_paths.add(key)
 
     @classmethod
     def exists(cls, state_path: Path) -> bool:
@@ -412,8 +441,7 @@ class OwnerHistoryDB:
         conn = _open_db(self.path, wal=False)
         try:
             with conn:
-                self._init_schema(conn)
-                self._import_legacy_if_needed(conn)
+                self._ensure_ready(conn)
                 self._insert_resource_row(conn, record)
                 ts = _finite_float(record.get('timestamp')) or time.time()
                 cutoff = ts - max(1, retention_days) * 86400
@@ -429,8 +457,7 @@ class OwnerHistoryDB:
         conn = _open_db(self.path, wal=False)
         try:
             with conn:
-                self._init_schema(conn)
-                self._import_legacy_if_needed(conn)
+                self._ensure_ready(conn)
                 conn.execute(
                     'INSERT OR REPLACE INTO disk_samples(ts, day, disks_json) VALUES (?,?,?)',
                     (ts, day, json.dumps(disks, ensure_ascii=False, separators=(',', ':'))),
@@ -457,6 +484,8 @@ class OwnerHistoryDB:
                     (*params, limit),
                 ).fetchall()
                 return [_row_to_history_record(r) for r in reversed(rows)]
+            if bucket_seconds > 0 and severity is None:
+                return self._query_history_bucketed_sql(conn, since, bucket_seconds)
             rows = conn.execute(f'SELECT * FROM resource_samples WHERE {where} ORDER BY ts ASC', params).fetchall()
             records = [_row_to_history_record(r) for r in rows]
             if bucket_seconds > 0:
@@ -465,46 +494,183 @@ class OwnerHistoryDB:
         finally:
             conn.close()
 
+    @staticmethod
+    def _query_history_bucketed_sql(conn: sqlite3.Connection, since: float, bucket_seconds: int) -> list[dict]:
+        """Aggregate worst-case metrics per time bucket directly in SQLite."""
+        agg_rows = conn.execute(
+            """SELECT CAST(ts / ? AS INTEGER) AS bkt,
+                      MAX(ts) AS max_ts,
+                      MAX(CASE severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 WHEN 'normal' THEN 0 ELSE 1 END) AS max_rank,
+                      MIN(mem_available_kib) AS min_mem_avail,
+                      MIN(swap_free_kib) AS min_swap_free,
+                      MAX(swap_total_kib) AS max_swap_total,
+                      MAX(psi_some_avg60) AS max_psi_some,
+                      MAX(psi_full_avg60) AS max_psi_full,
+                      MAX(swap_in_mib_per_minute) AS max_swap_in,
+                      MAX(swap_out_mib_per_minute) AS max_swap_out,
+                      COUNT(DISTINCT COALESCE(psi_status, 'legacy')) AS psi_status_cnt,
+                      MIN(COALESCE(psi_status, 'legacy')) AS psi_status_one,
+                      MAX(CASE WHEN psi_status = 'error' THEN 1 ELSE 0 END) AS has_psi_err
+               FROM resource_samples
+               WHERE ts >= ?
+               GROUP BY bkt
+               ORDER BY bkt ASC""",
+            (bucket_seconds, since),
+        ).fetchall()
+        if not agg_rows:
+            return []
+        latest_ts = [r['max_ts'] for r in agg_rows]
+        # Fetch full row details only for the latest timestamp of each bucket (~300 rows instead of 20k).
+        latest_map: dict[float, sqlite3.Row] = {}
+        chunk_size = 450
+        for i in range(0, len(latest_ts), chunk_size):
+            batch = latest_ts[i:i + chunk_size]
+            marks = ','.join('?' * len(batch))
+            for r in conn.execute(f'SELECT * FROM resource_samples WHERE ts IN ({marks})', batch):
+                latest_map[r['ts']] = r
+        # For buckets whose worst severity is warning/critical, fetch one matching row's reasons/observations.
+        alert_bkts = [r['bkt'] for r in agg_rows if r['max_rank'] > 0]
+        worst_text: dict[int, tuple[str, str, str]] = {}
+        if alert_bkts:
+            for r in conn.execute(
+                """SELECT CAST(ts / ? AS INTEGER) AS bkt, severity, reasons_json, observations_json
+                   FROM resource_samples
+                   WHERE ts >= ? AND severity != 'normal'
+                   ORDER BY ts ASC""",
+                (bucket_seconds, since),
+            ):
+                b = r['bkt']
+                sev = r['severity']
+                rank = SEVERITY_RANK.get(sev, 1)
+                prev = worst_text.get(b)
+                if prev is None or rank > SEVERITY_RANK.get(prev[0], -1):
+                    worst_text[b] = (sev, r['reasons_json'], r['observations_json'])
+        out: list[dict] = []
+        for agg in agg_rows:
+            ts = agg['max_ts']
+            base = latest_map.get(ts)
+            if base is None:
+                continue
+            rec = _row_to_history_record(base)
+            m = rec['metrics']
+            m['mem_available_kib'] = agg['min_mem_avail']
+            m['swap_free_kib'] = agg['min_swap_free']
+            m['swap_total_kib'] = agg['max_swap_total']
+            m['psi_some_avg60'] = agg['max_psi_some']
+            m['psi_full_avg60'] = agg['max_psi_full']
+            m['swap_in_mib_per_minute'] = agg['max_swap_in'] or 0.0
+            m['swap_out_mib_per_minute'] = agg['max_swap_out'] or 0.0
+            has_psi_val = agg['max_psi_some'] is not None or agg['max_psi_full'] is not None
+            if agg['psi_status_cnt'] == 1:
+                m['psi_status'] = agg['psi_status_one']
+            elif has_psi_val:
+                m['psi_status'] = 'partial'
+            else:
+                m['psi_status'] = 'error' if agg['has_psi_err'] else 'missing'
+            wt = worst_text.get(agg['bkt'])
+            if wt is not None:
+                rec['severity'] = wt[0]
+                rec['reasons'] = json.loads(wt[1]) if wt[1] else []
+                rec['observations'] = json.loads(wt[2]) if wt[2] else []
+            out.append(rec)
+        return out
+
     def query_attribution(self, since: float, bucket_seconds: int, top: int = 7) -> dict:
         step = bucket_seconds or 60
         conn = _open_db(self.path, readonly=True)
+        conn.row_factory = None
         try:
-            rows = conn.execute(
-                'SELECT ts, projects_json FROM session_samples WHERE ts >= ? ORDER BY ts ASC',
-                (since,),
+            # Exact per-bucket distinct sample count from PK index (ts).
+            bkt_meta = conn.execute(
+                """SELECT CAST(ts / ? AS INTEGER) AS bkt, MAX(ts) AS max_ts, COUNT(DISTINCT ts) AS n_ts
+                   FROM session_samples
+                   WHERE ts >= ?
+                   GROUP BY bkt
+                   ORDER BY bkt ASC""",
+                (step, since),
             ).fetchall()
+            if not bkt_meta:
+                return {'keys': [], 'rows': []}
+            buckets: dict[int, dict] = {
+                int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}, 'peak': {}}
+                for bkt, max_ts, n_ts in bkt_meta
+            }
+            # Single-project rows aggregated directly in SQLite with exact per-timestamp sums.
+            sql_rows = conn.execute(
+                """SELECT bkt, project, SUM(ts_rss) AS sum_rss, MAX(ts_rss) AS peak_rss, MAX(has_multi) AS any_multi
+                   FROM (
+                       SELECT CAST(ts / ? AS INTEGER) AS bkt, ts,
+                              COALESCE(NULLIF(project, ''), '(unknown)') AS project,
+                              SUM(CASE WHEN instr(projects_json, '},{') = 0 THEN rss_kib ELSE 0 END) AS ts_rss,
+                              MAX(instr(projects_json, '},{')) AS has_multi
+                       FROM session_samples
+                       WHERE ts >= ?
+                       GROUP BY bkt, ts, project
+                   )
+                   GROUP BY bkt, project""",
+                (step, since),
+            ).fetchall()
+            has_multi = False
+            for bkt, proj, sum_rss, peak_rss, any_multi in sql_rows:
+                if any_multi:
+                    has_multi = True
+                acc = buckets.get(int(bkt))
+                if acc is None:
+                    continue
+                if sum_rss:
+                    acc['sum'][proj] = acc['sum'].get(proj, 0) + int(sum_rss)
+                if peak_rss and int(peak_rss) > acc['peak'].get(proj, 0):
+                    acc['peak'][proj] = int(peak_rss)
+            multi_rows = conn.execute(
+                """SELECT ts, projects_json
+                   FROM session_samples
+                   WHERE ts >= ? AND instr(projects_json, '},{') > 0
+                   ORDER BY ts ASC""",
+                (since,),
+            ).fetchall() if has_multi else []
         finally:
             conn.close()
-        per_ts: dict[float, dict[str, int]] = {}
-        for row in rows:
-            ts = float(row['ts'])
-            usage = per_ts.setdefault(ts, {})
-            for part in json.loads(row['projects_json'] or '[]'):
-                name = str(part.get('project') or '(unknown)')
-                usage[name] = usage.get(name, 0) + int(part.get('rss_kib') or 0)
-        buckets: dict[int, dict] = {}
-        for ts, usage in sorted(per_ts.items()):
-            key = int(ts // step)
-            acc = buckets.setdefault(key, {'timestamp': ts, 'n': 0, 'sum': {}, 'peak': {}})
-            acc['timestamp'] = max(acc['timestamp'], ts)
-            acc['n'] += 1
-            for name, kib in usage.items():
-                acc['sum'][name] = acc['sum'].get(name, 0) + kib
-                acc['peak'][name] = max(acc['peak'].get(name, 0), kib)
+        if multi_rows:
+            cur_ts: float | None = None
+            cur_usage: dict[str, int] = {}
+
+            def _merge_multi(ts_val: float, usage_map: dict[str, int]) -> None:
+                acc = buckets.get(int(ts_val // step))
+                if acc is None:
+                    return
+                for name, kib in usage_map.items():
+                    acc['sum'][name] = acc['sum'].get(name, 0) + kib
+                    if kib > acc['peak'].get(name, 0):
+                        acc['peak'][name] = kib
+
+            for ts_val, pj in multi_rows:
+                ts_f = float(ts_val)
+                if cur_ts is not None and ts_f != cur_ts:
+                    _merge_multi(cur_ts, cur_usage)
+                    cur_usage = {}
+                cur_ts = ts_f
+                for part in json.loads(pj):
+                    name = str(part.get('project') or '(unknown)')
+                    cur_usage[name] = cur_usage.get(name, 0) + int(part.get('rss_kib') or 0)
+            if cur_ts is not None:
+                _merge_multi(cur_ts, cur_usage)
         peaks: dict[str, int] = {}
         for acc in buckets.values():
             for name, kib in acc['peak'].items():
-                peaks[name] = max(peaks.get(name, 0), kib)
+                if kib > peaks.get(name, 0):
+                    peaks[name] = kib
         keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
+        keep_set = set(keep)
         keys = keep + (['기타'] if len(peaks) > len(keep) else [])
         out_rows = []
         for _, acc in sorted(buckets.items()):
             sums: dict[str, int] = {}
+            n = max(1, acc['n'])
             for name, kib in acc['sum'].items():
-                label = name if name in keep else '기타'
+                label = name if name in keep_set else '기타'
                 sums[label] = sums.get(label, 0) + kib
             out_rows.append({'timestamp': acc['timestamp'],
-                             'projects': {k: round(v / acc['n']) for k, v in sums.items()}})
+                             'projects': {k: round(v / n) for k, v in sums.items()}})
         return {'keys': keys, 'rows': out_rows}
 
     def query_session_history(self, since: float, now: float | None = None,

@@ -1152,8 +1152,9 @@ def send_weekly_report(settings: Settings, now: float | None = None) -> bool:
     entry: dict[str, object] = {"slot": slot, "sent_at": current, "status": "sending",
                                "attempts": attempts + 1, "next_attempt_at": current + WEEKLY_RETRY_SECONDS,
                                "results": {}}
-    save_state(path, entry, durable=True)
+    # Build the report before persisting status='sending' so a transient DB read error never burns the week's slot.
     title, text, html_message = build_weekly_report(settings.state_path, current)
+    save_state(path, entry, durable=True)
     results = Notifier(settings).send(title, text, "report", channels={"gmail", "discord", "webhook"},
                                       html_message=html_message)
     _log_notification_results(results)
@@ -1251,6 +1252,7 @@ def _run_locked(settings: Settings) -> None:
             config_mtime = latest_mtime
             try:
                 settings = _reload_settings(settings, Settings.load(settings.config_path))
+                deliveries.update_settings(settings)
                 print("config reloaded", flush=True)
                 _log_config_warnings(settings)
             except Exception as exc:
@@ -1258,7 +1260,7 @@ def _run_locked(settings: Settings) -> None:
         started = time.monotonic()
         try:
             metrics, snapshot, evaluation = sample(settings, incident_mode=True)
-            deliveries.engine.settings = settings
+            deliveries.update_settings(settings)
             last_history, last_disk_history = record_history(
                 settings, metrics, snapshot, evaluation, last_history, last_disk_history
             )

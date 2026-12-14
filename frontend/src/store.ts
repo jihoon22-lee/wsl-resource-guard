@@ -61,7 +61,7 @@ export function applyTheme(choice: ThemeChoice): void {
   document.documentElement.dataset.theme = resolved;
 }
 
-export function initTheme(): void {
+export function initTheme(): () => void {
   let saved: ThemeChoice = 'system';
   try {
     const raw = localStorage.getItem(THEME_STORAGE_KEY);
@@ -73,10 +73,14 @@ export function initTheme(): void {
   }
   applyTheme(saved);
   if (window.matchMedia) {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => {
       if (themeChoice.value === 'system') applyTheme('system');
-    });
+    };
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
   }
+  return () => {};
 }
 
 export function showNotice(text: string, tone: NoticeState['tone'] = 'info'): void {
@@ -118,8 +122,10 @@ export async function refreshCore(force = false): Promise<void> {
   const failures: string[] = [];
   try {
     const suffix = force ? '?force=1' : '';
+    // Skip redundant /api/monitor polling on background ticks when SSE already streams live metrics.
+    const skipMonitor = !force && sseConnected.value && monitorData.value !== null;
     const [mon, svc, dsk, inc] = await Promise.allSettled([
-      apiGet<MonitorData>(`/api/monitor${suffix}`),
+      skipMonitor ? Promise.resolve(monitorData.value as MonitorData) : apiGet<MonitorData>(`/api/monitor${suffix}`),
       apiGet<ServicesData>('/api/services'),
       apiGet<DisksData>(`/api/disks${suffix}`),
       apiGet<IncidentsStore>('/api/incidents'),
@@ -171,15 +177,25 @@ export async function loadStorageExtras(force = false): Promise<void> {
   if (res[1].status === 'fulfilled') dockerDfData.value = res[1].value;
 }
 
+let timelineAbort: AbortController | null = null;
+let timelineSeq = 0;
+
 export async function loadTimelineData(range?: string): Promise<void> {
   const r = range || historyRange.value;
   historyRange.value = r;
+  if (timelineAbort) {
+    timelineAbort.abort();
+  }
+  const ctrl = new AbortController();
+  timelineAbort = ctrl;
+  const seq = ++timelineSeq;
   const [hist, attr, inc, aud] = await Promise.allSettled([
-    apiGet<HistorySample[]>(`/api/history?range=${encodeURIComponent(r)}`),
-    apiGet<AttributionData>(`/api/attribution?range=${encodeURIComponent(r)}`),
-    apiGet<IncidentsStore>('/api/incidents'),
-    apiGet<AuditRecord[]>('/api/audit'),
+    apiGet<HistorySample[]>(`/api/history?range=${encodeURIComponent(r)}`, ctrl.signal),
+    apiGet<AttributionData>(`/api/attribution?range=${encodeURIComponent(r)}`, ctrl.signal),
+    apiGet<IncidentsStore>('/api/incidents', ctrl.signal),
+    apiGet<AuditRecord[]>('/api/audit', ctrl.signal),
   ]);
+  if (seq !== timelineSeq || ctrl.signal.aborted) return;
   if (hist.status === 'fulfilled') historyData.value = hist.value;
   if (attr.status === 'fulfilled') attributionData.value = attr.value;
   if (inc.status === 'fulfilled') incidentsData.value = inc.value;
@@ -207,42 +223,63 @@ export async function loadSettingsData(): Promise<void> {
 
 let eventSource: EventSource | null = null;
 let pollTimer: number | null = null;
+let visibilityHandler: (() => void) | null = null;
+
+function connectEventSource(): void {
+  if (typeof EventSource === 'undefined' || eventSource || document.hidden) return;
+  const es = new EventSource('/api/stream?metrics=1');
+  eventSource = es;
+  es.addEventListener('open', () => {
+    sseConnected.value = true;
+  });
+  es.addEventListener('summary', (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data);
+      if (parsed && !parsed.error) {
+        summaryData.value = parsed as SummaryData;
+        sseConnected.value = true;
+      }
+    } catch {
+      // Ignore malformed frame.
+    }
+  });
+  es.addEventListener('metrics', (ev: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(ev.data);
+      if (parsed && parsed.metrics) {
+        monitorData.value = parsed as MonitorData;
+        sseConnected.value = true;
+      }
+    } catch {
+      // Ignore.
+    }
+  });
+  es.addEventListener('error', () => {
+    sseConnected.value = false;
+  });
+}
+
+function disconnectEventSource(): void {
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  sseConnected.value = false;
+}
 
 export function startLiveUpdates(): () => void {
   stopLiveUpdates();
   const refreshSec = bootstrapData.value?.refresh_seconds ?? 30;
-  if (typeof EventSource !== 'undefined') {
-    const es = new EventSource('/api/stream?metrics=1');
-    eventSource = es;
-    es.addEventListener('open', () => {
-      sseConnected.value = true;
-    });
-    es.addEventListener('summary', (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(ev.data);
-        if (parsed && !parsed.error) {
-          summaryData.value = parsed as SummaryData;
-          sseConnected.value = true;
-        }
-      } catch {
-        // Ignore malformed frame.
-      }
-    });
-    es.addEventListener('metrics', (ev: MessageEvent) => {
-      try {
-        const parsed = JSON.parse(ev.data);
-        if (parsed && parsed.metrics) {
-          monitorData.value = parsed as MonitorData;
-          sseConnected.value = true;
-        }
-      } catch {
-        // Ignore.
-      }
-    });
-    es.addEventListener('error', () => {
-      sseConnected.value = false;
-    });
-  }
+  connectEventSource();
+  visibilityHandler = () => {
+    if (document.hidden) {
+      disconnectEventSource();
+    } else {
+      connectEventSource();
+      void refreshCore(false);
+    }
+  };
+  document.addEventListener('visibilitychange', visibilityHandler);
   if (refreshSec > 0) {
     pollTimer = window.setInterval(() => {
       if (!document.hidden) {
@@ -254,13 +291,13 @@ export function startLiveUpdates(): () => void {
 }
 
 export function stopLiveUpdates(): void {
-  if (eventSource) {
-    eventSource.close();
-    eventSource = null;
+  disconnectEventSource();
+  if (visibilityHandler) {
+    document.removeEventListener('visibilitychange', visibilityHandler);
+    visibilityHandler = null;
   }
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
   }
-  sseConnected.value = false;
 }

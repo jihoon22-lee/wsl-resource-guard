@@ -20,6 +20,29 @@ def read_json(path: Path, default):
         return default
 
 
+def _quarantine_corrupt(path: Path, now: float) -> None:
+    """Move a corrupt delivery ledger aside so notifications can resume cleanly."""
+    import os
+    import secrets
+    target = path.with_name(f'{path.stem}.damaged-{int(now)}-{secrets.token_hex(3)}.json')
+    try:
+        os.replace(path, target)
+        print(f'delivery store {path.name} was corrupt; quarantined as {target.name}', flush=True)
+    except OSError:
+        pass
+
+
+def read_json_safe(path: Path, default, *, now: float | None = None, quarantine: bool = False):
+    try:
+        return json.loads(read_text(path, max_bytes=8 * 1024 * 1024))
+    except FileNotFoundError:
+        return default
+    except (ValueError, UnicodeDecodeError):
+        if quarantine:
+            _quarantine_corrupt(path, time.time() if now is None else now)
+        return default
+
+
 def failure_reason(detail: str) -> str:
     """Short, single-line cause for the ledger and journal.
 
@@ -143,7 +166,11 @@ class Delivery:
         store = read_store(self.settings.state_path / 'incidents.json')
         if not store['updated_at'] or not 0 <= now - store['updated_at'] <= max(60, self.settings.interval_seconds * 3):
             return 0  # Stale state cannot generate a fresh alert or recovery claim.
-        ledger = read_json(self.path, {'version': 1, 'events': {}})
+        try:
+            ledger = read_json(self.path, {'version': 1, 'events': {}})
+        except (ValueError, UnicodeDecodeError):
+            _quarantine_corrupt(self.path, now)
+            ledger = {'version': 1, 'events': {}}
         if not isinstance(ledger, dict) or not isinstance(ledger.get('events'), dict):
             raise ValueError('Invalid delivery state')
         if ledger.get('version', 1) != 1:
@@ -162,9 +189,13 @@ class Delivery:
         ledger['events'] = records
         notifier = Notifier(self.settings, self.shared)
         destinations = self.destinations(notifier)
-        decisions = read_json(self.shared / 'incident-decisions.json', {})
-        legacy_snooze = read_json(self.shared / 'alert-snooze.json', {}).get('until', 0)
-        origin = read_json(self.shared / 'dashboard.json', {}).get('origin', '')
+        decisions = read_json_safe(self.shared / 'incident-decisions.json', {})
+        if not isinstance(decisions, dict):
+            decisions = {}
+        snooze_raw = read_json_safe(self.shared / 'alert-snooze.json', {})
+        legacy_snooze = snooze_raw.get('until', 0) if isinstance(snooze_raw, dict) else 0
+        dash_raw = read_json_safe(self.shared / 'dashboard.json', {})
+        origin = dash_raw.get('origin', '') if isinstance(dash_raw, dict) else ''
         count = 0
         # Critical/new incidents take precedence over ordinary reminders.
         ordered = sorted(store['incidents'], key=lambda r: (r['severity'] == 'critical', r['opened_at']), reverse=True)
@@ -255,10 +286,14 @@ class Delivery:
         now = self.clock()
         send_weekly_report(self.settings, now)
         path = self.settings.state_path / 'scheduled-delivery.json'
-        record = read_json(path, {})
+        record = read_json_safe(path, {}, now=now, quarantine=True)
+        if not isinstance(record, dict):
+            record = {}
         if not email_heartbeat_due(now, record.get('slot', ''), self.settings):
             return
-        state = read_json(self.settings.state_path / 'state.json', {})
+        state = read_json_safe(self.settings.state_path / 'state.json', {})
+        if not isinstance(state, dict):
+            state = {}
         observed = state.get('updated_at', 0)
         if not observed or not 0 <= now - observed <= max(60, self.settings.interval_seconds * 3):
             return
@@ -266,7 +301,8 @@ class Delivery:
         record.update(slot=email_heartbeat_slot(now, self.settings), attempted_at=now, status='unknown',
                       last_attempt_at=now, last_success_at=last_success, finished_at=0)
         atomic_write(path, record)
-        origin = read_json(self.shared / 'dashboard.json', {}).get('origin', '')
+        dash = read_json_safe(self.shared / 'dashboard.json', {})
+        origin = dash.get('origin', '') if isinstance(dash, dict) else ''
         text = ('WSL 정기 상태\n관측 시각: ' + datetime.fromtimestamp(observed).astimezone().isoformat(timespec='seconds')
                 + '\n상태: ' + str(state.get('severity', 'unknown')) + '\n' + '\n'.join(state.get('reasons', []))
                 + '\nTailscale 연결 후 경보별 원인과 영향을 확인하세요.\n' + str(origin) + '/#timeline?tab=incidents')
@@ -291,9 +327,14 @@ class Delivery:
 
 class DeliveryWorker:
     def __init__(self, settings, shared):
+        self._settings_lock = threading.Lock()
         self.engine = Delivery(settings, shared)
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self.run, name='wrg-notifications', daemon=True)
+
+    def update_settings(self, settings) -> None:
+        with self._settings_lock:
+            self.engine.settings = settings
 
     def start(self):
         self.thread.start()
@@ -301,6 +342,9 @@ class DeliveryWorker:
     def run(self):
         while not self.stop_event.is_set():
             try:
+                with self._settings_lock:
+                    current_settings = self.engine.settings
+                self.engine.settings = current_settings
                 self.engine.tick()
                 self.engine.reports()
             except Exception as exc:

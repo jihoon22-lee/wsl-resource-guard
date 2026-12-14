@@ -12,15 +12,20 @@ import { WorkloadsView } from './views/WorkloadsView';
 
 export function App() {
   useEffect(() => {
-    initTheme();
+    const stopTheme = initTheme();
     const stopRouter = initRouter();
+    let disposed = false;
     let stopLive: (() => void) | null = null;
     void (async () => {
       await initBootstrap();
+      if (disposed) return;
       await refreshCore(false);
+      if (disposed) return;
       stopLive = startLiveUpdates();
     })();
     return () => {
+      disposed = true;
+      stopTheme();
       stopRouter();
       if (stopLive) stopLive();
     };

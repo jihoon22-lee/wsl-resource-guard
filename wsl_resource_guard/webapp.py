@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -400,12 +401,108 @@ def create_app(
     async def summary(request: Request) -> Response:
         return JSONResponse(await call_control({'op': 'summary'}))
 
+    # Single shared SSE fan-out hub for production mode (when sleep/stream_seconds are not overridden by tests).
+    class _StreamHub:
+        def __init__(self) -> None:
+            self._subs: dict[asyncio.Queue[tuple[str, str]], bool] = {}
+            self._task: asyncio.Task[None] | None = None
+            self._last_summary: str | None = None
+            self._last_metrics: str | None = None
+
+        def subscribe(self, include_metrics: bool) -> asyncio.Queue[tuple[str, str]]:
+            q: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=8)
+            self._subs[q] = include_metrics
+            if self._last_summary is not None:
+                q.put_nowait(('summary', self._last_summary))
+            if include_metrics and self._last_metrics is not None:
+                q.put_nowait(('metrics', self._last_metrics))
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._run())
+            return q
+
+        def unsubscribe(self, q: asyncio.Queue[tuple[str, str]]) -> None:
+            self._subs.pop(q, None)
+            if not self._subs and self._task is not None and not self._task.done():
+                self._task.cancel()
+
+        def _broadcast(self, event: str, payload: str, *, metrics_only: bool = False) -> None:
+            for q, wants_metrics in list(self._subs.items()):
+                if metrics_only and not wants_metrics:
+                    continue
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait((event, payload))
+                except asyncio.QueueFull:
+                    pass
+
+        async def _run(self) -> None:
+            metrics_at = 0.0
+            try:
+                while self._subs:
+                    try:
+                        data = await call_control({'op': 'summary'})
+                        payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
+                    except (ServiceError, ServiceUnavailable) as exc:
+                        payload = json.dumps({'error': str(exc)}, ensure_ascii=False)
+                    except Exception:
+                        payload = json.dumps({'error': '상태 스트림을 갱신하지 못했습니다.'}, ensure_ascii=False)
+                    if payload != self._last_summary:
+                        self._last_summary = payload
+                        self._broadcast('summary', payload)
+                    now_mono = time.monotonic()
+                    any_metrics = any(self._subs.values())
+                    if any_metrics and (metrics_at == 0.0 or now_mono - metrics_at >= 5.0):
+                        metrics_at = now_mono
+                        try:
+                            mdata = await call_control({'op': 'monitor', 'force': False})
+                            mpayload = json.dumps(mdata, ensure_ascii=False, sort_keys=True)
+                            if mpayload != self._last_metrics:
+                                self._last_metrics = mpayload
+                                self._broadcast('metrics', mpayload, metrics_only=True)
+                        except (ServiceError, ServiceUnavailable) as exc:
+                            self._broadcast('metrics_error', json.dumps({'error': str(exc)}, ensure_ascii=False), metrics_only=True)
+                        except Exception:
+                            self._broadcast('metrics_error', json.dumps({'error': '메트릭 스트림을 갱신하지 못했습니다.'}, ensure_ascii=False), metrics_only=True)
+                    await asyncio.sleep(STREAM_POLL_SECONDS)
+            except asyncio.CancelledError:
+                pass
+
+    stream_hub = _StreamHub()
+
     async def stream(request: Request) -> Response:
         """Async multi-tab SSE stream for summary and optional live metrics."""
         include_metrics = request.query_params.get('metrics') == '1'
         if request.method == 'HEAD':
             return Response(status_code=200, media_type='text/event-stream',
                             headers={'X-Accel-Buffering': 'no'})
+
+        if sleep is None and stream_seconds is None:
+            async def shared_events():
+                yield 'retry: 3000\n\n'
+                queue = stream_hub.subscribe(include_metrics)
+                try:
+                    while True:
+                        if await request.is_disconnected():
+                            break
+                        try:
+                            ev, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                            yield f'event: {ev}\ndata: {payload}\n\n'
+                        except asyncio.TimeoutError:
+                            if await request.is_disconnected():
+                                break
+                            yield ': keep-alive\n\n'
+                finally:
+                    stream_hub.unsubscribe(queue)
+
+            return StreamingResponse(
+                shared_events(),
+                media_type='text/event-stream',
+                headers={'X-Accel-Buffering': 'no'},
+            )
 
         async def events():
             yield 'retry: 3000\n\n'
@@ -565,6 +662,7 @@ def create_app(
             try:
                 initial = await call_control(req)
                 cursor_ts = initial.get('fetched_at') if isinstance(initial, dict) else time.time()
+                init_text = initial.get('text', '') if isinstance(initial, dict) else ''
                 yield f"event: init\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
             except (ServiceError, ServiceUnavailable) as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
@@ -572,8 +670,8 @@ def create_app(
             except Exception:
                 yield f"event: error\ndata: {json.dumps({'error': '로그 스트림을 시작하지 못했습니다.'}, ensure_ascii=False)}\n\n"
                 return
-            last_since = datetime.fromtimestamp(float(cursor_ts or time.time()), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-            last_text = ''
+            last_ts = float(cursor_ts or time.time())
+            recent_lines: deque[str] = deque(init_text.splitlines()[-256:], maxlen=256)
             while True:
                 if stream_seconds is not None and time.monotonic() - started >= stream_seconds:
                     break
@@ -582,18 +680,28 @@ def create_app(
                 await do_sleep(LOG_STREAM_POLL_SECONDS)
                 if await request.is_disconnected():
                     break
-                poll_req: dict[str, object] = {'op': 'logs', 'id': identifier, 'lines': 120, 'since': last_since}
+                # Overlap by 1s to avoid missing sub-second lines, then deduplicate against recent_lines.
+                since_dt = datetime.fromtimestamp(max(0.0, last_ts - 1.0), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                poll_req: dict[str, object] = {'op': 'logs', 'id': identifier, 'lines': 120, 'since': since_dt}
                 if container:
                     poll_req['container'] = container
                 try:
                     data = await call_control(poll_req)
                     text = data.get('text', '') if isinstance(data, dict) else ''
-                    fetched = data.get('fetched_at') if isinstance(data, dict) else time.time()
-                    if text and text != last_text:
-                        last_text = text
+                    fetched = float((data.get('fetched_at') if isinstance(data, dict) else None) or time.time())
+                    last_ts = max(last_ts, fetched)
+                    new_lines: list[str] = []
+                    if text:
+                        recent_set = set(recent_lines)
+                        for line in text.splitlines():
+                            if line and line not in recent_set:
+                                new_lines.append(line)
+                                recent_lines.append(line)
+                                recent_set.add(line)
+                    if new_lines:
                         quiet_since = time.monotonic()
-                        yield f"event: chunk\ndata: {json.dumps({'text': text, 'fetched_at': fetched}, ensure_ascii=False)}\n\n"
-                        last_since = datetime.fromtimestamp(float(fetched or time.time()), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                        chunk_text = '\n'.join(new_lines)
+                        yield f"event: chunk\ndata: {json.dumps({'text': chunk_text, 'fetched_at': fetched}, ensure_ascii=False)}\n\n"
                     elif time.monotonic() - quiet_since >= 15.0:
                         quiet_since = time.monotonic()
                         yield ': keep-alive\n\n'
