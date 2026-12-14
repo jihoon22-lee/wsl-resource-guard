@@ -1480,3 +1480,28 @@ p {
     justify-content: center;
   }
 }
+
+.container-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.health-log-box {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle, rgba(127, 127, 127, 0.08));
+  border-left: 3px solid var(--crit);
+  overflow-wrap: anywhere;
+}
+
+.code-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle, rgba(127, 127, 127, 0.08));
+  overflow-x: auto;
+  white-space: pre;
+  line-height: 1.45;
+}

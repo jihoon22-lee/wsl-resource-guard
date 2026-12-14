@@ -253,12 +253,29 @@ export function ServicesView() {
                   </div>
                   {svc.error && <div class="text-crit small">{svc.error}</div>}
                   {svc.containers && svc.containers.length > 0 && (
-                    <div class="cell-tags">
-                      {svc.containers.map((c) => (
-                        <Badge key={c.name} tone={c.state === 'running' ? 'ok' : 'muted'}>
-                          {c.name}
-                        </Badge>
-                      ))}
+                    <div class="container-meta-list">
+                      <div class="cell-tags">
+                        {svc.containers.map((c) => {
+                          const unhealthy = c.health === 'unhealthy';
+                          const tone = unhealthy ? 'crit' : c.state === 'running' ? 'ok' : 'muted';
+                          return (
+                            <Badge key={c.name} tone={tone}>
+                              {c.name}
+                              {c.memory_bytes != null ? ` · ${fmtGiBFromBytes(c.memory_bytes, 2)}` : ''}
+                              {c.restart_count && c.restart_count > 0 ? ` · 재시작 ${c.restart_count}회` : ''}
+                              {unhealthy ? ' · unhealthy' : ''}
+                            </Badge>
+                          );
+                        })}
+                      </div>
+                      {svc.containers.map((c) =>
+                        c.health_log && c.health_log.length > 0 ? (
+                          <div key={`hlog-${c.name}`} class="health-log-box mono small">
+                            <strong>{c.name} healthcheck:</strong>{' '}
+                            {c.health_log[c.health_log.length - 1]}
+                          </div>
+                        ) : null
+                      )}
                     </div>
                   )}
                 </td>

@@ -150,7 +150,7 @@ class Actions:
 
     def escalate(self, token, snapshot, actor, uid):
         """2nd-step confirmed SIGKILL escalation strictly for remaining verified members."""
-        from .processes import kill_block_reason, signal_verified_process
+        from .processes import kill_block_reason, process_start_ticks, signal_verified_process
         rows = self.load()
         row = rows.get(token)
         if row is None or row.get('actor') != actor:
@@ -182,6 +182,7 @@ class Actions:
             return self.public(row)
         row.update(status='executing', escalated_at=time.time(), escalated_pids=[],
                    progress_at=time.time(),
+                   execution_owner=[os.getpid(), process_start_ticks(os.getpid())],
                    message='남은 프로세스에 강제 종료(SIGKILL)를 보내고 있습니다.')
         self.save(rows)  # Durable before the first SIGKILL.
         for process in targets:

@@ -19,6 +19,7 @@ import (
 var (
 	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
 	psapi                        = syscall.NewLazyDLL("psapi.dll")
+	advapi32                     = syscall.NewLazyDLL("advapi32.dll")
 	procGlobalMemoryStatusEx     = kernel32.NewProc("GlobalMemoryStatusEx")
 	procGetTickCount64           = kernel32.NewProc("GetTickCount64")
 	procGetLogicalDrives         = kernel32.NewProc("GetLogicalDrives")
@@ -29,6 +30,10 @@ var (
 	procProcess32NextW           = kernel32.NewProc("Process32NextW")
 	procOpenProcess              = kernel32.NewProc("OpenProcess")
 	procGetProcessMemoryInfo     = psapi.NewProc("GetProcessMemoryInfo")
+	procRegOpenKeyExW            = advapi32.NewProc("RegOpenKeyExW")
+	procRegEnumKeyExW            = advapi32.NewProc("RegEnumKeyExW")
+	procRegQueryValueExW         = advapi32.NewProc("RegQueryValueExW")
+	procRegCloseKey              = advapi32.NewProc("RegCloseKey")
 )
 
 const (
@@ -38,6 +43,11 @@ const (
 	processQueryLimitedInformation = 0x1000
 	processVMRead                  = 0x0010
 	maxPath                        = 260
+	hkeyCurrentUser                = uintptr(0x80000001)
+	hkeyLocalMachine               = uintptr(0x80000002)
+	keyRead                        = 0x20019
+	regSZ                          = 1
+	regExpandSZ                    = 2
 )
 
 type memoryStatusEx struct {
@@ -83,6 +93,7 @@ type CachedSlow struct {
 	At      time.Time
 	WSLList string
 	Lxss    []snapshot.LxssEntry
+	OSBuild string
 }
 
 func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
@@ -125,6 +136,24 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 			Committed:   snapshot.U64Ptr(committed),
 			CommitLimit: snapshot.U64Ptr(ms.TotalPageFile),
 		}
+		if ms.TotalPageFile > ms.TotalPhys {
+			allocMB := (ms.TotalPageFile - ms.TotalPhys) / (1024 * 1024)
+			var usedMB uint64
+			physUsed := uint64(0)
+			if ms.TotalPhys > ms.AvailPhys {
+				physUsed = ms.TotalPhys - ms.AvailPhys
+			}
+			if committed > physUsed {
+				usedMB = (committed - physUsed) / (1024 * 1024)
+				if usedMB > allocMB {
+					usedMB = allocMB
+				}
+			}
+			p.Pagefile = []snapshot.PagefileInfo{{
+				AllocatedMB: snapshot.U64Ptr(allocMB),
+				UsedMB:      snapshot.U64Ptr(usedMB),
+			}}
+		}
 	}
 
 	// 2. Fixed volumes via GetLogicalDrives + GetDriveTypeW + GetDiskFreeSpaceExW
@@ -162,17 +191,28 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 	// 3. Processes (vmmem* + Top 8 by WorkingSet) via Toolhelp32 + GetProcessMemoryInfo
 	p.Vmmem, p.Top = collectProcesses()
 
-	// 4. Slow metadata (wsl.exe -l -v) cached for 60s
+	// 4. Slow metadata (wsl.exe -l -v, Lxss registry, Windows build) cached for 60s
 	if slow == nil || time.Since(slow.At) >= 60*time.Second {
 		list := runWSLList(ctx)
+		lxss := readLxssRegistry()
+		build := readWindowsBuild()
 		if slow != nil {
 			slow.At = now
 			slow.WSLList = list
+			slow.Lxss = lxss
+			slow.OSBuild = build
 		}
 		p.WSLList = list
+		p.Lxss = lxss
+		if p.OS != nil && build != "" {
+			p.OS.Build = build
+		}
 	} else {
 		p.WSLList = slow.WSLList
 		p.Lxss = slow.Lxss
+		if p.OS != nil && slow.OSBuild != "" {
+			p.OS.Build = slow.OSBuild
+		}
 	}
 
 	// 5. Optional NVIDIA GPU
@@ -261,11 +301,103 @@ func runWSLList(ctx context.Context) string {
 	defer cancel()
 	cmd := exec.CommandContext(tctx, "wsl.exe", "-l", "-v")
 	cmd.Env = append(os.Environ(), "WSL_UTF8=1")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		return ""
 	}
 	return strings.ReplaceAll(out.String(), "\x00", "")
+}
+
+func regQueryString(hKey uintptr, name string) string {
+	valPtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return ""
+	}
+	var valType uint32
+	var dataLen uint32
+	r, _, _ := procRegQueryValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(valPtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		0,
+		uintptr(unsafe.Pointer(&dataLen)),
+	)
+	if r != 0 || (valType != regSZ && valType != regExpandSZ) || dataLen == 0 || dataLen > 4096 {
+		return ""
+	}
+	buf := make([]uint16, (dataLen+1)/2)
+	r, _, _ = procRegQueryValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(valPtr)),
+		0,
+		uintptr(unsafe.Pointer(&valType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&dataLen)),
+	)
+	if r != 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+func readWindowsBuild() string {
+	subPtr, err := syscall.UTF16PtrFromString(`SOFTWARE\Microsoft\Windows NT\CurrentVersion`)
+	if err != nil {
+		return ""
+	}
+	var hKey uintptr
+	r, _, _ := procRegOpenKeyExW.Call(hkeyLocalMachine, uintptr(unsafe.Pointer(subPtr)), 0, keyRead, uintptr(unsafe.Pointer(&hKey)))
+	if r != 0 {
+		return ""
+	}
+	defer procRegCloseKey.Call(hKey)
+	return regQueryString(hKey, "CurrentBuildNumber")
+}
+
+func readLxssRegistry() []snapshot.LxssEntry {
+	subPtr, err := syscall.UTF16PtrFromString(`Software\Microsoft\Windows\CurrentVersion\Lxss`)
+	if err != nil {
+		return []snapshot.LxssEntry{}
+	}
+	var hRoot uintptr
+	r, _, _ := procRegOpenKeyExW.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(subPtr)), 0, keyRead, uintptr(unsafe.Pointer(&hRoot)))
+	if r != 0 {
+		return []snapshot.LxssEntry{}
+	}
+	defer procRegCloseKey.Call(hRoot)
+
+	entries := []snapshot.LxssEntry{}
+	nameBuf := make([]uint16, 256)
+	for idx := uint32(0); idx < 64; idx++ {
+		nameLen := uint32(len(nameBuf))
+		r, _, _ := procRegEnumKeyExW.Call(
+			hRoot,
+			uintptr(idx),
+			uintptr(unsafe.Pointer(&nameBuf[0])),
+			uintptr(unsafe.Pointer(&nameLen)),
+			0, 0, 0, 0,
+		)
+		if r != 0 {
+			break
+		}
+		subName := syscall.UTF16ToString(nameBuf[:nameLen])
+		childPtr, err := syscall.UTF16PtrFromString(subName)
+		if err != nil {
+			continue
+		}
+		var hChild uintptr
+		if cr, _, _ := procRegOpenKeyExW.Call(hRoot, uintptr(unsafe.Pointer(childPtr)), 0, keyRead, uintptr(unsafe.Pointer(&hChild))); cr != 0 {
+			continue
+		}
+		distro := regQueryString(hChild, "DistributionName")
+		base := regQueryString(hChild, "BasePath")
+		procRegCloseKey.Call(hChild)
+		if distro != "" {
+			entries = append(entries, snapshot.LxssEntry{Name: distro, Base: base})
+		}
+	}
+	return entries
 }

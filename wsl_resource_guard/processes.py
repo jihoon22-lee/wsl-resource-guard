@@ -220,29 +220,52 @@ def _launches_program(command: str, programs: frozenset[str]) -> bool:
     return script is not None and os.path.basename(script).split(".", 1)[0] in programs
 
 
-def _read_process(pid: int, clock_ticks: int, uptime: float) -> ProcessInfo | None:
-    first_token = process_start_ticks(pid)
-    if first_token is None:
-        return None
-    proc_dir = Path("/proc") / str(pid)
+def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: int | None = None) -> ProcessInfo | None:
+    base = f"/proc/{pid}"
     try:
-        status_text = (proc_dir / "status").read_text(encoding="utf-8")
-        stat_text = (proc_dir / "stat").read_text(encoding="utf-8")
+        with open(f"{base}/stat", "r", encoding="utf-8") as fh:
+            stat_text = fh.read()
+        with open(f"{base}/status", "r", encoding="utf-8") as fh:
+            status_text = fh.read()
     except (OSError, UnicodeDecodeError):
         return None
 
-    status: dict[str, str] = {}
+    uid = -1
+    ppid = 0
+    rss = 0
+    swap = 0
+    name = "?"
+    state = "?"
     for line in status_text.splitlines():
-        if ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        status[key] = value.strip()
-    try:
-        uid = int(status.get("Uid", "-1").split()[0])
-        ppid = int(status.get("PPid", "0").split()[0])
-        rss = int(status.get("VmRSS", "0 kB").split()[0])
-        swap = int(status.get("VmSwap", "0 kB").split()[0])
-    except (ValueError, IndexError):
+        if line.startswith("Name:"):
+            name = line[5:].strip()
+        elif line.startswith("State:"):
+            parts = line[6:].split()
+            state = parts[0] if parts else "?"
+        elif line.startswith("Uid:"):
+            try:
+                uid = int(line[4:].split()[0])
+            except (ValueError, IndexError):
+                return None
+            if expected_uid is not None and uid != expected_uid:
+                return None
+        elif line.startswith("PPid:"):
+            try:
+                ppid = int(line[5:].split()[0])
+            except (ValueError, IndexError):
+                return None
+        elif line.startswith("VmRSS:"):
+            try:
+                rss = int(line[6:].split()[0])
+            except (ValueError, IndexError):
+                return None
+        elif line.startswith("VmSwap:"):
+            try:
+                swap = int(line[7:].split()[0])
+            except (ValueError, IndexError):
+                return None
+
+    if expected_uid is not None and uid != expected_uid:
         return None
 
     closing = stat_text.rfind(")")
@@ -250,7 +273,7 @@ def _read_process(pid: int, clock_ticks: int, uptime: float) -> ProcessInfo | No
     try:
         start_ticks = int(fields[19])
     except (ValueError, IndexError):
-        start_ticks = 0
+        return None
     age = max(0.0, uptime - start_ticks / clock_ticks) if start_ticks else 0.0
     try:
         cpu_jiffies = int(fields[11]) + int(fields[12])
@@ -258,34 +281,36 @@ def _read_process(pid: int, clock_ticks: int, uptime: float) -> ProcessInfo | No
         cpu_jiffies = 0
 
     try:
-        raw_command = (proc_dir / "cmdline").read_bytes()
+        with open(f"{base}/cmdline", "rb") as fh:
+            raw_command = fh.read()
         command = raw_command.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
         argv = tuple(arg.decode('utf-8', errors='replace') for arg in raw_command.rstrip(b'\0').split(b'\0'))
     except OSError:
         command = ""
         argv = ()
     try:
-        cwd = os.readlink(proc_dir / "cwd")
+        cwd = os.readlink(f"{base}/cwd")
     except OSError:
         cwd = ""
     try:
         cgroup = ""
-        for line in (proc_dir / "cgroup").read_text(encoding="utf-8").splitlines():
-            parts = line.split(":", 2)
-            if len(parts) == 3 and parts[0] == "0":
-                cgroup = parts[2]
-                break
+        with open(f"{base}/cgroup", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    cgroup = parts[2]
+                    break
     except OSError:
         cgroup = ""
 
-    if first_token != start_ticks or process_start_ticks(pid) != start_ticks:
+    if process_start_ticks(pid) != start_ticks:
         return None
     return ProcessInfo(
         pid=pid,
         ppid=ppid,
         uid=uid,
-        name=status.get("Name", "?"),
-        state=status.get("State", "?").split()[0],
+        name=name,
+        state=state,
         rss_kib=rss,
         swap_kib=swap,
         age_seconds=age,
@@ -302,23 +327,31 @@ def scan_processes(uid: int | None = None) -> dict[int, ProcessInfo]:
     wanted_uid = os.getuid() if uid is None else uid
     clock_ticks = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
     try:
-        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        with open("/proc/uptime", "r", encoding="utf-8") as fh:
+            uptime = float(fh.read().split()[0])
     except (OSError, ValueError, IndexError):
         uptime = 0.0
     processes: dict[int, ProcessInfo] = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        process = _read_process(int(entry.name), clock_ticks, uptime)
-        if process and process.uid == wanted_uid:
-            processes[process.pid] = process
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_uid != wanted_uid:
+                    continue
+            except OSError:
+                continue
+            process = _read_process(int(entry.name), clock_ticks, uptime, expected_uid=wanted_uid)
+            if process and process.uid == wanted_uid:
+                processes[process.pid] = process
     return processes
 
 
 def process_start_ticks(pid: int) -> int | None:
     """Kernel start-time token for pid; a reused pid yields a different value."""
     try:
-        stat_text = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8")
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+            stat_text = fh.read()
     except OSError:
         return None
     closing = stat_text.rfind(")")
@@ -392,6 +425,50 @@ def signal_verified_process(process: ProcessInfo, expected_uid: int, sig: int) -
             signal.pidfd_send_signal(fd, sig)
         return True
     except ProcessLookupError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def signal_verified_sighup(pid: int, expected_start_ticks: int, expected_uid: int) -> bool:
+    """Send SIGHUP to a verified owner process (e.g., guard config reload) via pidfd.
+
+    Verifies owner UID and start_ticks after opening pidfd, and drops root
+    credentials when invoked from the root controller.
+    """
+    if pid <= 1 or pid == os.getpid() or expected_uid <= 0 or expected_start_ticks <= 0:
+        return False
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+    except (ProcessLookupError, OSError):
+        return False
+    try:
+        current = _read_process(pid, os.sysconf('SC_CLK_TCK'), 0)
+        if (current is None or current.state in ('Z', 'X')
+                or current.pid != pid or current.uid != expected_uid
+                or current.start_ticks != expected_start_ticks):
+            return False
+        if os.geteuid() == 0:
+            account = pwd.getpwuid(expected_uid)
+            code = (
+                'import signal,sys\n'
+                'try: signal.pidfd_send_signal(int(sys.argv[1]), signal.SIGHUP)\n'
+                'except ProcessLookupError: sys.exit(3)\n'
+                'except PermissionError: sys.exit(4)\n'
+            )
+            result = subprocess.run(
+                ['/usr/bin/python3', '-I', '-c', code, str(fd)],
+                user=expected_uid, group=account.pw_gid, extra_groups=(),
+                pass_fds=(fd,), cwd='/', env={'LANG': 'C.UTF-8'},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False,
+            )
+            return result.returncode == 0
+        signal.pidfd_send_signal(fd, signal.SIGHUP)
+        return True
+    except (ProcessLookupError, OSError, KeyError, subprocess.SubprocessError):
         return False
     finally:
         os.close(fd)

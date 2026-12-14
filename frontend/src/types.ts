@@ -30,9 +30,14 @@ export interface DiskRow {
     status?: string;
   };
   insight?: {
+    hours_to_warning?: number | null;
     hours_to_critical?: number | null;
+    days_to_warning?: number | null;
+    days_to_critical?: number | null;
     recent_gib_per_hour?: number | null;
-    daily_gib_delta?: number | null;
+    daily_delta_gib?: number | null;
+    gib_per_day?: number | null;
+    vhd_reclaim_gib?: number | null;
   };
 }
 
@@ -49,10 +54,25 @@ export interface HostSnapshot {
     available_bytes?: number | null;
     commit_used_bytes?: number | null;
     commit_limit_bytes?: number | null;
+    pagefile_allocated_bytes?: number | null;
+    pagefile_used_bytes?: number | null;
+    pagefile_peak_bytes?: number | null;
   };
   vmmem?: {
     working_set_bytes?: number | null;
     private_bytes?: number | null;
+  };
+  wslconfig?: {
+    present?: boolean | null;
+    memory?: string | null;
+    swap?: string | null;
+    processors?: string | null;
+    auto_memory_reclaim?: string | null;
+    sparse_vhd?: string | null;
+  };
+  windows?: {
+    build?: string;
+    boot_at?: number | null;
   };
   processes?: Array<{
     name: string;
@@ -62,8 +82,9 @@ export interface HostSnapshot {
   distros?: Array<{
     name: string;
     state?: string;
-    version?: string;
+    version?: string | number;
     default?: boolean;
+    vhd_dir?: string;
   }>;
   gpu?: GpuSnapshot;
 }
@@ -238,6 +259,9 @@ export interface ServiceContainer {
   state: string;
   health?: string;
   restart_policy?: string;
+  memory_bytes?: number | null;
+  restart_count?: number;
+  health_log?: string[];
 }
 
 export interface ServiceHealth {
@@ -370,15 +394,29 @@ export interface IncidentDelivery {
   reason?: string;
 }
 
+export interface IncidentDeliveryEnvelope {
+  revision?: number;
+  state?: string;
+  alerted_at?: number;
+  next_reminder_at?: number;
+  destinations?: Record<string, IncidentDelivery>;
+  recovery_keys?: string[];
+}
+
 export interface IncidentRow {
   id: string;
   key: string;
   kind?: string;
-  state: 'active' | 'resolved' | string;
+  state: 'new' | 'active' | 'resolving' | 'resolved' | 'unknown' | string;
   severity: Severity;
   reason: string;
+  guidance?: string;
+  stale?: boolean;
+  recovery_pending?: boolean;
+  recovery_unconfirmed?: boolean;
   opened_at: number;
-  updated_at: number;
+  observed_at?: number;
+  updated_at?: number;
   resolved_at?: number | null;
   revision?: number;
   target_id?: string;
@@ -396,7 +434,7 @@ export interface IncidentRow {
     until?: number;
     actor?: string;
   };
-  delivery?: Record<string, IncidentDelivery>;
+  delivery?: IncidentDeliveryEnvelope | Record<string, IncidentDelivery>;
   history?: Array<{ at: number; event: string; severity?: string; reason?: string }>;
 }
 
@@ -405,7 +443,7 @@ export interface IncidentsStore {
   updated_at: number;
   stale: boolean;
   incidents: IncidentRow[];
-  reasons_7d?: Array<{ label: string; count: number; total_seconds: number }>;
+  reasons_7d?: Array<{ label: string; episodes?: number; count?: number; total_seconds: number }>;
   delivery_unavailable?: boolean;
 }
 
@@ -467,7 +505,7 @@ export interface ActionRecord {
 export interface ConfigRule {
   key: string;
   value: number | string | boolean | null;
-  kind: 'int' | 'float' | 'bool' | 'quiet';
+  kind: 'int' | 'float' | 'bool' | 'quiet' | 'channels';
   editable: boolean;
   min: number | null;
   max: number | null;

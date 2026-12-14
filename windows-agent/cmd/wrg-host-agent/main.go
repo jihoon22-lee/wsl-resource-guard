@@ -82,9 +82,14 @@ func main() {
 	if dataDir == "" {
 		dataDir = defaultDataDir()
 	}
-	cfg := loadConfig(filepath.Join(dataDir, "agent-config.json"))
+	configPath := filepath.Join(dataDir, "agent-config.json")
+	cfg := loadConfig(configPath)
 	if *intervalFlag >= 5 {
 		cfg.IntervalSeconds = *intervalFlag
+	}
+	var configModTime time.Time
+	if info, err := os.Stat(configPath); err == nil {
+		configModTime = info.ModTime()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -95,6 +100,24 @@ func main() {
 	slow := &collector.CachedSlow{}
 	wd := watchdog.New(cfg.Config)
 	started := time.Now()
+
+	reloadConfigIfChanged := func(ticker *time.Ticker) {
+		info, err := os.Stat(configPath)
+		if err != nil || info.ModTime().Equal(configModTime) {
+			return
+		}
+		configModTime = info.ModTime()
+		next := loadConfig(configPath)
+		if *intervalFlag >= 5 {
+			next.IntervalSeconds = *intervalFlag
+		}
+		if next.IntervalSeconds != cfg.IntervalSeconds && ticker != nil {
+			ticker.Reset(time.Duration(next.IntervalSeconds) * time.Second)
+		}
+		cfg = next
+		wd.UpdateConfig(cfg.Config)
+		log.Printf("reloaded agent configuration interval=%ds watchdog=%v", cfg.IntervalSeconds, cfg.Enabled)
+	}
 
 	runOnce := func() error {
 		payload, err := collector.Collect(ctx, slow)
@@ -113,7 +136,10 @@ func main() {
 	}
 
 	if err := runOnce(); err != nil {
-		log.Fatalf("collect failed: %v", err)
+		if *once {
+			log.Fatalf("collect failed: %v", err)
+		}
+		log.Printf("initial collect failed (will retry): %v", err)
 	}
 	if *once {
 		return
@@ -131,6 +157,7 @@ func main() {
 			log.Printf("wrg-host-agent shutting down")
 			return
 		case <-ticker.C:
+			reloadConfigIfChanged(ticker)
 			if err := runOnce(); err != nil {
 				log.Printf("collect error: %v", err)
 			}

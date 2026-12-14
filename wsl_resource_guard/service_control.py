@@ -122,6 +122,8 @@ class Controller:
         self._snapshot_lock = threading.Lock()
         self._snapshot_cache: dict | None = None
         self._snapshot_at = 0.0
+        # Protects shared health, summary, docker-df, and leak caches across server/sampler threads.
+        self._state_lock = threading.Lock()
         # Per-service HTTP health from the background sampler, keyed by id.
         self._health: dict[str, dict] = {}
         self._paseo_health: dict | None = None
@@ -130,33 +132,38 @@ class Controller:
         self._summary_rows_at = 0.0
         self._docker_df_cache: dict | None = None
         self._docker_df_at = 0.0
+        self._leaks_cache: list[dict] | None = None
+        self._leaks_at = 0.0
         self.launch_runtime = LAUNCH_RUNTIME
         self.linger_dir = LINGER_DIR
         self._launcher_checks: dict[str, tuple[float, str]] = {}
         self._worker_lock = threading.Lock()
         self._owner_worker = None
         self._owner_worker_uid: int | None = None
+        self._slow_worker = None
+        self._slow_worker_uid: int | None = None
 
     def close(self) -> None:
         with self._worker_lock:
-            if self._owner_worker is not None:
-                self._owner_worker.close()
-                self._owner_worker = None
-                self._owner_worker_uid = None
+            for attr, uid_attr in (('_owner_worker', '_owner_worker_uid'), ('_slow_worker', '_slow_worker_uid')):
+                worker = getattr(self, attr)
+                if worker is not None:
+                    worker.close()
+                    setattr(self, attr, None)
+                    setattr(self, uid_attr, None)
 
     def _wake_guard(self) -> None:
         """Send SIGHUP to the verified running Guard process so config changes apply immediately."""
         try:
+            owner = pwd.getpwnam(self.load()['owner'])
             state = self._owner_context().get('state') or {}
             pid = state.get('writer_pid')
             ticks = state.get('writer_start_ticks')
-            if type(pid) is not int or pid <= 1 or type(ticks) is not int:
+            if type(pid) is not int or pid <= 1 or type(ticks) is not int or ticks <= 0:
                 return
-            from .processes import process_start_ticks
-            if process_start_ticks(pid) != ticks:
-                return
-            os.kill(pid, signal.SIGHUP)
-        except (OSError, ControlError, ValueError):
+            from .processes import signal_verified_sighup
+            signal_verified_sighup(pid, ticks, owner.pw_uid)
+        except (OSError, KeyError, ControlError, ValueError):
             pass
 
     def write_shared(self, name: str, value: object) -> None:
@@ -179,7 +186,8 @@ class Controller:
         until = time.time() + minutes * 60 if minutes else 0
         self.write_shared('alert-snooze.json', {'until': until, 'actor': actor[:160],
                                                 'created_at': time.time()})
-        self._monitor_cache = {}
+        with self._monitor_lock:
+            self._monitor_cache = {}
         if not minutes:
             return {'message': '재알림 일시 정지를 해제했습니다.', 'until': 0}
         label = f'{minutes // 60}시간' if minutes >= 60 else f'{minutes}분'
@@ -659,17 +667,20 @@ class Controller:
         if not ids:
             return []
         fmt = '\t'.join('{{json ' + field + '}}' for field in
-                        ('.Id', '.Name', '.State', '.HostConfig.RestartPolicy', '.Config.Labels'))
+                        ('.Id', '.Name', '.State', '.HostConfig.RestartPolicy', '.Config.Labels', '.RestartCount'))
         output = self.run('docker', 'inspect', '--format', fmt, *ids)
         result = []
         for line in output.splitlines():
-            identifier, name, state, policy, labels = map(json.loads, line.split('\t'))
+            parts = line.split('\t')
+            identifier, name, state, policy, labels = map(json.loads, parts[:5])
+            restart_count = int(json.loads(parts[5])) if len(parts) >= 6 else 0
             if not re.fullmatch('[a-f0-9]{64}', identifier):
                 raise ControlError('잘못된 Docker 컨테이너 ID입니다.')
             if str(labels.get('com.docker.compose.oneoff', '')).lower() == 'true':
                 continue
             result.append({'id': identifier, 'name': name.lstrip('/'), 'state': state,
-                           'policy': policy.get('Name', 'no'), 'labels': labels})
+                           'policy': policy.get('Name', 'no'), 'labels': labels,
+                           'restart_count': restart_count})
         return result
 
     def discover(self) -> list[dict]:
@@ -788,22 +799,47 @@ class Controller:
                                     'active' if running == len(group) else 'inactive')
                     row['detail'] = f'{running}/{len(group)} 컨테이너 실행'
                     row['registered'] = True
-                    row['containers'] = [{'name': c['name'], 'state': c['state']['Status'],
-                                          'health': c['state'].get('Health', {}).get('Status', ''),
-                                          'restart_policy': c['policy']} for c in group]
-                    row['drift'] = any((c['policy'] != 'no') != bool(entry['autostart']) for c in group)
-                    row['error'] = docker_error or ('Docker 재시작 정책이 설정과 다릅니다. 자동 실행 설정을 다시 적용하세요.' if row['drift'] else '')
                     memory = 0
                     found = False
+                    container_rows = []
                     for c in group:
+                        c_mem: int | None = None
                         for path in (Path('/sys/fs/cgroup/system.slice') / f"docker-{c['id']}.scope/memory.current",
                                      Path('/sys/fs/cgroup/docker') / c['id'] / 'memory.current'):
                             try:
-                                memory += int(path.read_text())
+                                c_mem = int(path.read_text())
+                                memory += c_mem
                                 found = True
                                 break
                             except (OSError, ValueError):
                                 pass
+                        health_obj = c['state'].get('Health') if isinstance(c['state'].get('Health'), dict) else {}
+                        health_status = str(health_obj.get('Status', ''))
+                        health_log: list[str] = []
+                        if health_status in ('unhealthy', 'starting') and isinstance(health_obj.get('Log'), list):
+                            for entry_log in health_obj['Log'][-3:]:
+                                if not isinstance(entry_log, dict):
+                                    continue
+                                code = entry_log.get('ExitCode')
+                                out_txt = ' '.join(str(entry_log.get('Output') or '').split())
+                                clean = ''.join(ch for ch in out_txt if ch.isprintable())[:160]
+                                if clean or code is not None:
+                                    health_log.append(f"exit {code}: {clean}" if clean else f"exit {code}")
+                        c_row: dict[str, object] = {
+                            'name': c['name'],
+                            'state': c['state']['Status'],
+                            'health': health_status,
+                            'restart_policy': c['policy'],
+                            'restart_count': int(c.get('restart_count') or 0),
+                        }
+                        if c_mem is not None:
+                            c_row['memory_bytes'] = c_mem
+                        if health_log:
+                            c_row['health_log'] = health_log
+                        container_rows.append(c_row)
+                    row['containers'] = container_rows
+                    row['drift'] = any((c['policy'] != 'no') != bool(entry['autostart']) for c in group)
+                    row['error'] = docker_error or ('Docker 재시작 정책이 설정과 다릅니다. 자동 실행 설정을 다시 적용하세요.' if row['drift'] else '')
                     row['memory_bytes'] = memory if found else None
                     row['autostart_label'] = 'enabled' if entry['autostart'] else 'disabled'
                     if entry.get('launcher'):
@@ -811,15 +847,18 @@ class Controller:
             except (ControlError, subprocess.TimeoutExpired):
                 row.update(state='unknown', error='서비스 상태를 조회하지 못했습니다. 서비스 제어 로그를 확인하세요.',
                            detail='상태 조회 실패')
-            health = self._health.get(entry['id'])
+            with self._state_lock:
+                health = self._health.get(entry['id'])
+                paseo_health = self._paseo_health
+                paseo_invocation = self._paseo_invocation
             if health and health.get('url') == entry.get('url'):
                 row['health'] = _http_health(health, runtime)
             if entry['kind'] == 'systemd' and entry['target'] == paseo.UNIT:
                 row.pop('health', None)
                 if row['state'] == 'active':
-                    same_run = self._paseo_invocation and self._paseo_invocation == state.get('InvocationID')
-                    row['health'] = (paseo.fresh_health(self._paseo_health)
-                                     if self._paseo_health and same_run else paseo.pending_health())
+                    same_run = paseo_invocation and paseo_invocation == state.get('InvocationID')
+                    row['health'] = (paseo.fresh_health(paseo_health)
+                                     if paseo_health and same_run else paseo.pending_health())
             rows.append(row)
         return {'services': rows, 'origin': data['origin'], 'updated_at': time.time()}
 
@@ -915,7 +954,8 @@ class Controller:
                 entry['name'] = clean_name
             if clean_url is not None:
                 if entry.get('url') != clean_url:
-                    self._health.pop(identifier, None)
+                    with self._state_lock:
+                        self._health.pop(identifier, None)
                 entry['url'] = clean_url
             atomic_json(self.registry, data)
             return {'message': f"{entry['name']} 서비스 정보를 수정했습니다.",
@@ -976,7 +1016,8 @@ class Controller:
             operation = {'enable': 'start', 'disable': 'stop', 'remove': 'stop'}.get(action, action)
             message = '설정을 적용했습니다.'
             if operation in ('start', 'stop', 'restart'):
-                self._health.pop(identifier, None)
+                with self._state_lock:
+                    self._health.pop(identifier, None)
                 if entry['kind'] == 'systemd':
                     activation_socket = ACTIVATION_SOCKETS.get(entry['target'])
                     if activation_socket and operation == 'stop':
@@ -1283,7 +1324,8 @@ class Controller:
                 done.append(pid)
             except ControlError:
                 skipped.append(pid)
-        self._monitor_cache = {}
+        with self._monitor_lock:
+            self._monitor_cache = {}
         message = f'오래된 세션 {len(done)}개에 SIGTERM을 보냈습니다.'
         if skipped:
             message += f' {len(skipped)}개는 지금 오래된 세션이 아니거나 종료할 수 없어 건너뛰었습니다.'
@@ -1296,15 +1338,20 @@ class Controller:
         disk_keys = [k for k in since if '.disk.' in k]
         # Each snapshot costs a systemctl call per service; the stream polls
         # every few seconds, so service rows are refreshed at most every 30 s.
-        if self._summary_rows is None or time.monotonic() - self._summary_rows_at >= 30:
-            self._summary_rows, self._summary_rows_at = self.snapshot()['services'], time.monotonic()
-        rows = self._summary_rows
+        with self._state_lock:
+            rows = self._summary_rows if (self._summary_rows is not None and time.monotonic() - self._summary_rows_at < 30) else None
+        if rows is None:
+            fresh_rows = self.snapshot()['services']
+            with self._state_lock:
+                self._summary_rows, self._summary_rows_at = fresh_rows, time.monotonic()
+                rows = fresh_rows
         problems = [r for r in rows if r.get('category') == 'app' and (
             r.get('state') in ('failed', 'degraded', 'unknown', 'missing') or r.get('error')
             or r.get('drift') or (r.get('autostart') and r.get('state') != 'active')
             or (r.get('state') == 'active' and r.get('health')
                 and r['health'].get('ok') is not True))]
-        cached = self._monitor_cache or {}
+        with self._monitor_lock:
+            cached = dict(self._monitor_cache) if self._monitor_cache else {}
         return {'severity': state.get('severity', 'unknown'),
                 'updated_at': state.get('updated_at'),
                 'stale_after_seconds': max(60, self._owner_settings().interval_seconds * 3),
@@ -1325,6 +1372,14 @@ class Controller:
             return
         from .storage import ControllerDB
         ControllerDB(self.registry.parent).append_service_memory(time.time(), values, retention_days)
+        with self._state_lock:
+            self._leaks_cache = None
+            self._leaks_at = 0.0
+        try:
+            leaks = self.service_memory_leaks()
+            self.write_shared('service-leaks.json', {'updated_at': time.time(), 'leaks': leaks})
+        except (OSError, KeyError, ControlError):
+            pass
 
     def service_memory_history(self, limit: int = 1440) -> list:
         """Chronological per-service memory samples (default: last ~24h at 1/min)."""
@@ -1347,26 +1402,36 @@ class Controller:
 
     def service_memory_leaks(self, window: int = 360) -> list[dict]:
         """Services whose memory grew steadily across the recent ~6h window."""
+        if window == 360:
+            with self._state_lock:
+                if self._leaks_cache is not None and time.monotonic() - self._leaks_at < 60:
+                    return list(self._leaks_cache)
         records = self.service_memory_history(window)
         if len(records) < 180:
-            return []
-        span = records[-1]['timestamp'] - records[0]['timestamp']
-        if span < 3 * 3600:
-            return []
-        names = {s['id']: s['name'] for s in self.load()['services']}
-        leaks = []
-        for sid in sorted({sid for r in records for sid in r['services']}):
-            series = [r['services'].get(sid) for r in records]
-            series = [v for v in series if isinstance(v, (int, float))]
-            if len(series) < 180:
-                continue
-            first, last = series[0], series[-1]
-            steps_up = sum(1 for a, b in zip(series, series[1:]) if b >= a)
-            if (last - first >= 512 * 2**20 and last >= first * 1.3
-                    and steps_up / (len(series) - 1) >= 0.6):
-                leaks.append({'id': sid, 'name': names.get(sid, sid),
-                              'from_bytes': first, 'to_bytes': last,
-                              'hours': round(span / 3600, 1)})
+            leaks: list[dict] = []
+        else:
+            span = records[-1]['timestamp'] - records[0]['timestamp']
+            if span < 3 * 3600:
+                leaks = []
+            else:
+                names = {s['id']: s['name'] for s in self.load()['services']}
+                leaks = []
+                for sid in sorted({sid for r in records for sid in r['services']}):
+                    series = [r['services'].get(sid) for r in records]
+                    series = [v for v in series if isinstance(v, (int, float))]
+                    if len(series) < 180:
+                        continue
+                    first, last = series[0], series[-1]
+                    steps_up = sum(1 for a, b in zip(series, series[1:]) if b >= a)
+                    if (last - first >= 512 * 2**20 and last >= first * 1.3
+                            and steps_up / (len(series) - 1) >= 0.6):
+                        leaks.append({'id': sid, 'name': names.get(sid, sid),
+                                      'from_bytes': first, 'to_bytes': last,
+                                      'hours': round(span / 3600, 1)})
+        if window == 360:
+            with self._state_lock:
+                self._leaks_cache = list(leaks)
+                self._leaks_at = time.monotonic()
         return leaks
 
     def check_health(self, probe=probe_url) -> None:
@@ -1393,7 +1458,8 @@ class Controller:
                           'error': f'HTTP 검사 실패 ({type(exc).__name__})'}
             result.update(url=entry['url'], _runtime=runtime)
             fresh[entry['id']] = result
-        self._health = fresh
+        with self._state_lock:
+            self._health = fresh
         self._invalidate_snapshot()
 
     def check_paseo_health(self) -> None:
@@ -1402,16 +1468,22 @@ class Controller:
         registered = any(s.get('kind') == 'systemd' and s.get('target') == paseo.UNIT for s in entries)
         state = self.unit_state(paseo.UNIT) if registered else {}
         if state.get('ActiveState') != 'active':
-            self._paseo_health = None
-            self._paseo_invocation = None
-        else:
-            if self._paseo_invocation != state.get('InvocationID'):
+            with self._state_lock:
                 self._paseo_health = None
-            self._paseo_invocation = state.get('InvocationID')
+                self._paseo_invocation = None
+        else:
+            invocation = state.get('InvocationID')
+            with self._state_lock:
+                if self._paseo_invocation != invocation:
+                    self._paseo_health = None
+                    self._paseo_invocation = invocation
             try:
-                self._paseo_health = paseo.normalize(self._owner_read('paseo-health'))
+                probed = paseo.normalize(self._owner_read('paseo-health'))
             except (OSError, ValueError, ControlError, subprocess.TimeoutExpired):
-                self._paseo_health = paseo.normalize(None)
+                probed = paseo.normalize(None)
+            with self._state_lock:
+                self._paseo_invocation = invocation
+                self._paseo_health = probed
         self._invalidate_snapshot()
 
     def paseo_health_loop(self, interval: float = 60.0, stop: threading.Event | None = None) -> None:
@@ -1427,8 +1499,9 @@ class Controller:
 
     def docker_df(self) -> dict:
         """Read-only `docker system df`; cached because it walks image layers."""
-        if self._docker_df_cache is not None and time.monotonic() - self._docker_df_at < 300:
-            return self._docker_df_cache
+        with self._state_lock:
+            if self._docker_df_cache is not None and time.monotonic() - self._docker_df_at < 300:
+                return self._docker_df_cache
         if self.unit_state('docker.service').get('ActiveState') != 'active':
             return {'available': False, 'error': 'Docker가 중지되어 있습니다.', 'rows': []}
         output = self.run('docker', 'system', 'df', '--format', '{{json .}}', timeout=60)
@@ -1442,7 +1515,8 @@ class Controller:
                 rows.append({key: str(item.get(key, '')) for key in
                              ('Type', 'TotalCount', 'Active', 'Size', 'Reclaimable')})
         result = {'available': True, 'rows': rows, 'checked_at': time.time()}
-        self._docker_df_cache, self._docker_df_at = result, time.monotonic()
+        with self._state_lock:
+            self._docker_df_cache, self._docker_df_at = result, time.monotonic()
         return result
 
     def service_memory_loop(self, interval: float = 60.0, stop: threading.Event | None = None) -> None:
@@ -1540,13 +1614,20 @@ class Controller:
     def _owner_read(self, operation: str, args: dict | None = None):
         from .owner_worker import ResidentOwnerWorker
         owner = pwd.getpwnam(self.load()['owner'])
+        # Isolate potentially slow probes (paseo-health, forced disk scan) on a dedicated worker
+        # so fast summary/monitor/history/incidents reads never block or lose their cache on timeout.
+        is_slow = operation == 'paseo-health' or (operation == 'disks' and isinstance(args, dict) and args.get('force') is True)
+        worker_attr, uid_attr = ('_slow_worker', '_slow_worker_uid') if is_slow else ('_owner_worker', '_owner_worker_uid')
         with self._worker_lock:
-            if self._owner_worker is None or self._owner_worker_uid != owner.pw_uid:
-                if self._owner_worker is not None:
-                    self._owner_worker.close()
-                self._owner_worker = ResidentOwnerWorker(owner)
-                self._owner_worker_uid = owner.pw_uid
-            worker = self._owner_worker
+            current = getattr(self, worker_attr)
+            current_uid = getattr(self, uid_attr)
+            if current is None or current_uid != owner.pw_uid:
+                if current is not None:
+                    current.close()
+                current = ResidentOwnerWorker(owner)
+                setattr(self, worker_attr, current)
+                setattr(self, uid_attr, owner.pw_uid)
+            worker = current
         try:
             return worker.call(operation, args)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1745,6 +1826,32 @@ class Controller:
         result['config_request'] = self.config_request_status()
         return result
 
+    def support_bundle(self) -> dict:
+        from .support_bundle import build_support_bundle
+        from .storage import ControllerDB
+        settings_data = self.settings_info()
+        state = self._owner_context().get('state') or {}
+        try:
+            incidents = self.incidents().get('incidents', [])
+        except ControlError:
+            incidents = []
+        try:
+            services = self.snapshot().get('services', [])
+        except ControlError:
+            services = []
+        audit_rows = (
+            ControllerDB(self.registry.parent).query_audit(30)
+            if ControllerDB.exists(self.registry.parent) else []
+        )
+        return build_support_bundle(
+            settings_info=settings_data,
+            state=state,
+            incidents=incidents,
+            services=services,
+            audit=audit_rows,
+            leaks=self.service_memory_leaks(),
+        )
+
     def audit(self, request: dict, uid: int, error: str = '', result: object = None) -> None:
         # Record identifiers and outcome only; never persist logs, commands, or secrets.
         record = {'time': datetime.now(timezone.utc).isoformat(), 'uid': uid,
@@ -1781,15 +1888,24 @@ class Controller:
         if op == 'target-detail':
             return self.target_detail(request.get('id'))
         if op in ('action-preview', 'action-execute', 'action-escalate', 'action-status'):
-            if op == 'action-escalate' and request.get('confirmed') is not True:
-                raise ControlError('강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
-            result = self.action_operation(op.removeprefix('action-'), request.get('id'), str(request.get('actor', '')))
+            try:
+                if op == 'action-escalate' and request.get('confirmed') is not True:
+                    raise ControlError('강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
+                result = self.action_operation(op.removeprefix('action-'), request.get('id'), str(request.get('actor', '')))
+            except Exception as exc:
+                if op != 'action-status':
+                    self.audit(request, uid, str(exc))
+                raise
             if op != 'action-status':
                 error = '종료 요청 미실행 또는 일부 처리 실패' if result.get('status') in ('rejected', 'partial', 'unknown', 'expired') else ''
                 self.audit(request, uid, error=error, result=result)
             return result
         if op == 'incident-decision':
-            result = self.incident_decision(request.get('id'), request.get('choice'), request.get('minutes'), request.get('actor', ''))
+            try:
+                result = self.incident_decision(request.get('id'), request.get('choice'), request.get('minutes'), request.get('actor', ''))
+            except Exception as exc:
+                self.audit(request, uid, str(exc))
+                raise
             self.audit(request, uid, result=result)
             return result
         if op == 'list':
@@ -1814,6 +1930,8 @@ class Controller:
             return downsample_service_memory(self.service_memory_history())
         if op == 'settings':
             return self.settings_info()
+        if op == 'support-bundle':
+            return self.support_bundle()
         if op == 'config-request':
             return self.config_request_status(request.get('id'))
         if op == 'docker-df':
@@ -1918,17 +2036,23 @@ class ControlHandler(socketserver.StreamRequestHandler):
         try:
             if uid not in self.server.allowed_uids:
                 raise ControlError('이 사용자는 서비스 관리 권한이 없습니다.')
-            raw = self.rfile.readline(16385)
-            if len(raw) > 16384 or not raw.endswith(b'\n'):
+            raw = self.rfile.readline(32769)
+            if len(raw) > 32768 or not raw.endswith(b'\n'):
                 raise ControlError('요청 크기 제한을 초과했습니다.')
             result = self.server.controller.dispatch(json.loads(raw), uid, self.server.web_uid)
             payload = {'ok': True, 'data': result}
-        except (ControlError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        except ControlError as exc:
             payload = {'ok': False, 'error': str(exc)}
             from .services import ERROR_STATUSES
             code = getattr(exc, 'code', '')
             if code in ERROR_STATUSES:
                 payload['code'] = code
+        except subprocess.TimeoutExpired:
+            print('controller request timed out', file=sys.stderr, flush=True)
+            payload = {'ok': False, 'error': '요청 처리 시간이 초과됐습니다. 서비스 제어 로그를 확인하세요.'}
+        except (ValueError, OSError) as exc:
+            print(f'controller request error={type(exc).__name__}', file=sys.stderr, flush=True)
+            payload = {'ok': False, 'error': '서비스 관리 요청을 처리하지 못했습니다. 관리자 서비스 로그를 확인하세요.'}
         except Exception:
             import traceback
             traceback.print_exc()
@@ -1971,11 +2095,19 @@ def main() -> int:
                              kwargs={'stop': sampler_stop}, daemon=True).start()
             threading.Thread(target=controller.paseo_health_loop,
                              kwargs={'stop': sampler_stop}, daemon=True).start()
+
+            def _request_shutdown(_signum, _frame):
+                sampler_stop.set()
+                threading.Thread(target=server.shutdown, daemon=True).start()
+
+            signal.signal(signal.SIGTERM, _request_shutdown)
+            signal.signal(signal.SIGINT, _request_shutdown)
             try:
                 server.serve_forever()
             finally:
                 sampler_stop.set()
                 controller.close()
+                path.unlink(missing_ok=True)
     return 0
 
 

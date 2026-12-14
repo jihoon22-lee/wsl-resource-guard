@@ -1,11 +1,12 @@
 {
   "name": "wrg-dashboard-frontend",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "build": "vite build"
   },
   "dependencies": {

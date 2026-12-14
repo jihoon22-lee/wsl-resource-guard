@@ -59,5 +59,5 @@
 - 웹 요청에서 임의 명령·경로·유닛 내용을 실행하지 않는다. 제한된 서비스 제어 연산, Tailscale 신원 확인, CSRF 검증을 유지한다.
 - LLM 토큰 수집·구독 인증·통계 코드는 독립 `llm-usage-dashboard` 프로젝트에 둔다.
 - 로직 변경의 기본 검증: `.venv/bin/python -m unittest discover -s tests -q`.
-- 서비스 UI 변경: `node --check wsl_resource_guard/web/app.js`, `.venv/bin/python tests/browser_offline.py`, 필요하면 `.venv/bin/python tests/browser_smoke.py`.
+- 서비스 UI 변경: `cd frontend && pnpm typecheck && pnpm build && pnpm test`, `node --check wsl_resource_guard/web/sw.js`, `node tests/worker_notifications.js`, `.venv/bin/python tests/browser_offline.py`, 필요하면 `.venv/bin/python tests/browser_actionable.py --browser chromium`.
 - 서비스 등록·부팅 복구 변경은 관련 단위 테스트와 격리된 대상의 수명주기를 확인한다. 검증을 위해 무관한 운영 서비스나 WSL 전체를 재시작하지 않는다.

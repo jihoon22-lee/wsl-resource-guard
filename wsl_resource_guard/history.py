@@ -22,7 +22,9 @@ from .safe_read import iter_text_lines
 
 # range key -> (lookback seconds, bucket seconds). A 0 bucket means raw samples.
 HISTORY_RANGES = {
+    '1h': (3600, 0),
     '3h': (3 * 3600, 0),
+    '12h': (12 * 3600, 120),
     '24h': (24 * 3600, 300),
     '7d': (7 * 86400, 1800),
     '14d': (14 * 86400, 3600),
@@ -155,6 +157,7 @@ def downsample(records: Iterable[dict], bucket_seconds: int) -> list[dict]:
             acc['severity'] = record.get('severity')
             acc['reasons'] = list(record.get('reasons') or [])
             acc['observations'] = list(record.get('observations') or [])
+            budget.keep(key, {k: v for k, v in acc.items() if k != '_psi_statuses'})
         acc['_psi_statuses'].add(psi_status(metrics))
         merged = acc['metrics']
         for field in _MIN_KEYS:
@@ -169,8 +172,7 @@ def downsample(records: Iterable[dict], bucket_seconds: int) -> list[dict]:
             value = metrics.get(field)
             if value is not None and latest:
                 merged[field] = value
-        budget.keep(key, {k: v for k, v in acc.items() if k != '_psi_statuses'})
-    for acc in buckets.values():
+    for key, acc in buckets.items():
         statuses = acc.pop('_psi_statuses')
         has_value = any(acc['metrics'].get(k) is not None
                         for k in ('psi_some_avg60', 'psi_full_avg60'))
@@ -181,6 +183,7 @@ def downsample(records: Iterable[dict], bucket_seconds: int) -> list[dict]:
         else:
             status = 'error' if 'error' in statuses else 'missing'
         acc['metrics']['psi_status'] = status
+        budget.keep(key, acc)
     return [buckets[key] for key in sorted(buckets)]
 
 

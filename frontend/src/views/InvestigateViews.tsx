@@ -4,7 +4,37 @@ import { Badge, EmptyState, StatusNote } from '../components/Ui';
 import { fmtDuration, fmtGiBFromKiB, fmtPid, fmtTime, severityLabel } from '../format';
 import { currentRoute, navigate } from '../router';
 import { showNotice } from '../store';
-import type { ActionRecord, IncidentRow, TargetDetail } from '../types';
+import type { ActionRecord, IncidentDelivery, IncidentDeliveryEnvelope, IncidentRow, TargetDetail } from '../types';
+
+export function extractIncidentDeliveries(
+  delivery: IncidentRow['delivery']
+): Array<[string, IncidentDelivery]> {
+  if (!delivery || typeof delivery !== 'object') return [];
+  const env = delivery as IncidentDeliveryEnvelope;
+  if (env.destinations && typeof env.destinations === 'object' && !Array.isArray(env.destinations)) {
+    return Object.entries(env.destinations).filter(
+      (entry): entry is [string, IncidentDelivery] =>
+        Boolean(entry[1] && typeof entry[1] === 'object' && 'status' in entry[1])
+    );
+  }
+  return Object.entries(delivery as Record<string, unknown>).filter(
+    (entry): entry is [string, IncidentDelivery] =>
+      Boolean(entry[1] && typeof entry[1] === 'object' && 'channel' in (entry[1] as object) && 'status' in (entry[1] as object))
+  );
+}
+
+type BadgeTone = 'ok' | 'warn' | 'crit' | 'muted' | 'info' | 'normal' | 'warning' | 'critical' | 'unknown';
+
+export function incidentStateBadge(inc: IncidentRow): { tone: BadgeTone; label: string } {
+  if (inc.state === 'resolved') {
+    if (inc.recovery_unconfirmed) return { tone: 'muted', label: '감시 종료 · 회복 미확인' };
+    if (inc.recovery_pending) return { tone: 'info', label: '회복 확인 대기' };
+    return { tone: 'muted', label: '해소됨' };
+  }
+  if (inc.state === 'resolving') return { tone: 'info', label: '회복 확인 중' };
+  if (inc.state === 'unknown') return { tone: 'warn', label: '관측 중단' };
+  return { tone: inc.severity, label: severityLabel(inc.severity) };
+}
 
 export function IncidentDetailView() {
   const id = currentRoute.value.params.id || '';
@@ -46,7 +76,10 @@ export function IncidentDetailView() {
   if (error) return <StatusNote tone="crit" text={error} />;
   if (!incident) return <StatusNote text="사건 상세 정보를 불러오는 중입니다…" />;
 
-  const deliveries = Object.entries(incident.delivery || {});
+  const deliveries = extractIncidentDeliveries(incident.delivery);
+  const badge = incidentStateBadge(incident);
+  const isOpen = incident.state !== 'resolved';
+  const quickAction = currentRoute.value.params.quick || '';
 
   return (
     <div id="incident-detail" class="view-stack">
@@ -65,13 +98,25 @@ export function IncidentDetailView() {
           <h1>{incident.reason}</h1>
         </div>
         <div class="cell-tags">
-          <Badge tone={incident.state === 'active' ? incident.severity : 'muted'}>
-            {incident.state === 'active' ? severityLabel(incident.severity) : '해소됨'}
-          </Badge>
+          <Badge tone={badge.tone}>{badge.label}</Badge>
+          {incident.stale && <Badge tone="warn">마지막 확인값</Badge>}
         </div>
       </div>
 
+      {isOpen && quickAction === 'defer60' && (
+        <div class="alert-banner tone-warn">
+          <div class="alert-banner-head">
+            <strong>푸시 알림 빠른 대응 · 1시간 유예 요청</strong>
+            <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={() => void decide('defer', 60)}>
+              1시간 유예 확인
+            </button>
+          </div>
+          <p class="muted small">보안을 위해 알림 클릭 시 자동 변경하지 않고 확인 후 1시간 재알림을 유예합니다.</p>
+        </div>
+      )}
+
       <section class="card">
+        {incident.guidance && <p class="small">{incident.guidance}</p>}
         <dl class="kv-list">
           <div class="kv-item">
             <dt>사건 ID</dt>
@@ -81,6 +126,12 @@ export function IncidentDetailView() {
             <dt>발생 시각</dt>
             <dd class="mono small">{fmtTime(incident.opened_at, true)}</dd>
           </div>
+          {incident.observed_at && (
+            <div class="kv-item">
+              <dt>최근 관측</dt>
+              <dd class="mono small">{fmtTime(incident.observed_at, true)}</dd>
+            </div>
+          )}
           {incident.resolved_at && (
             <div class="kv-item">
               <dt>해소 시각</dt>
@@ -93,7 +144,7 @@ export function IncidentDetailView() {
           </div>
         </dl>
 
-        {incident.state === 'active' && (
+        {isOpen && (
           <div class="btn-group">
             <button type="button" class="btn btn-secondary btn-sm" disabled={busy} onClick={() => void decide('acknowledge')}>
               확인함
@@ -387,6 +438,19 @@ export function ActionDetailView() {
   useEffect(() => {
     void checkStatus();
   }, [id]);
+
+  // Automatically re-check while termination/escalation is executing or verifying.
+  useEffect(() => {
+    if (!record || (record.status !== 'executing' && record.status !== 'verifying')) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void checkStatus();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [record?.status, record?.checked_at, id]);
 
   const escalateSigkill = async () => {
     setBusy(true);

@@ -47,7 +47,26 @@ export async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> 
   return parseResponse<T>(res);
 }
 
-export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
+async function refreshCsrfToken(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/bootstrap', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (data && typeof data.csrf === 'string' && data.csrf) {
+      csrfToken = data.csrf;
+      return true;
+    }
+  } catch {
+    // Fall through to original error.
+  }
+  return false;
+}
+
+export async function apiPost<T>(path: string, body: unknown = {}, retried = false): Promise<T> {
   const res = await fetch(path, {
     method: 'POST',
     credentials: 'same-origin',
@@ -58,5 +77,11 @@ export async function apiPost<T>(path: string, body: unknown = {}): Promise<T> {
     },
     body: JSON.stringify(body),
   });
+  if (res.status === 403 && !retried) {
+    const refreshed = await refreshCsrfToken();
+    if (refreshed) {
+      return apiPost<T>(path, body, true);
+    }
+  }
   return parseResponse<T>(res);
 }

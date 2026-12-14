@@ -48,6 +48,38 @@ def read_snooze_until(shared_dir: Path = SHARED_DIR, now: float | None = None) -
     return until if current < until <= current + 86400 + 60 else 0.0
 
 
+def read_service_leaks(shared_dir: Path = SHARED_DIR, now: float | None = None) -> list[dict]:
+    """Fresh service memory leak detections written by the root controller."""
+    try:
+        data = json.loads(read_text(shared_dir / "service-leaks.json", max_bytes=65536))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    updated = data.get("updated_at")
+    current = time.time() if now is None else now
+    if type(updated) not in (int, float) or not (-60 <= current - float(updated) <= 900):
+        return []
+    raw_leaks = data.get("leaks")
+    if not isinstance(raw_leaks, list):
+        return []
+    result: list[dict] = []
+    for item in raw_leaks[:32]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        if (type(item.get("from_bytes")) in (int, float)
+                and type(item.get("to_bytes")) in (int, float)
+                and type(item.get("hours")) in (int, float)):
+            result.append({
+                "id": item["id"][:80],
+                "name": str(item.get("name") or item["id"])[:80],
+                "from_bytes": float(item["from_bytes"]),
+                "to_bytes": float(item["to_bytes"]),
+                "hours": float(item["hours"]),
+            })
+    return result
+
+
 @dataclass(slots=True)
 class Evaluation:
     severity: str
@@ -181,6 +213,7 @@ def evaluate(
     *,
     previous_critical: set[str] | None = None,
     host_unobservable_since: float = 0.0,
+    service_leaks: list[dict] | None = None,
 ) -> Evaluation:
     conditions: list[AlertCondition] = []
     observations: list[str] = []
@@ -337,6 +370,23 @@ def evaluate(
                 f"MCP 트리 {snapshot.mcp_count}개(프로세스 {snapshot.mcp_process_count}개), "
                 f"RSS {snapshot.mcp_rss_kib / KIB_PER_GIB:.2f} GiB",
                 settings.process_warning_sustain_seconds,
+            )
+        )
+
+    for leak in service_leaks or []:
+        sid = str(leak.get("id") or "")
+        if not sid:
+            continue
+        name = str(leak.get("name") or sid)
+        from_gib = float(leak.get("from_bytes") or 0) / 2**30
+        to_gib = float(leak.get("to_bytes") or 0) / 2**30
+        hours = float(leak.get("hours") or 0)
+        conditions.append(
+            AlertCondition(
+                f"warning.service_leak.{sid}",
+                "warning",
+                f"서비스 메모리 지속 증가 · {name} ({from_gib:.2f} → {to_gib:.2f} GiB / {hours:.1f}시간)",
+                sustain_seconds=0,
             )
         )
 
@@ -723,101 +773,62 @@ def next_email_heartbeat_at(
     raise ValueError('Heartbeat schedule has no upcoming local minute')
 
 
-def sample(settings: Settings, persist: bool = True,
-           shared_dir: Path = SHARED_DIR, incident_mode: bool = False) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
-    state_path = settings.state_path / "state.json"
-    state = load_state(state_path)
-    newer = state.get("version", STATE_VERSION)
-    if type(newer) is not int or newer > STATE_VERSION:
-        # Written by a later version: its meaning is unknown here. This file is
-        # only the latest sample, so it is replaced rather than interpreted.
-        state = {}
-    previous = _metrics_from_state(state)
-    metrics = read_system_metrics(previous)
-    previous_host = previous.host if previous else {}
-    metrics.disks = read_disks(
-        settings.disk_drives, settings.wsl_vhd_path or detected_vhd_path(previous_host),
-        previous.disks if previous else None, interval=settings.disk_refresh_seconds,
-    )
-    metrics.host = read_host_snapshot(previous_host, interval=settings.host_memory_refresh_seconds)
-    metrics.gpu = read_gpu(previous.gpu if previous else None, interval=settings.host_memory_refresh_seconds)
-    # The history chart keeps reading these three fields.
-    vmmem = metrics.host.get("vmmem") if isinstance(metrics.host.get("vmmem"), dict) else None
-    observed, attempted = metrics.host.get("observed_at"), metrics.host.get("attempted_at")
-    if vmmem and type(observed) in (int, float) and type(vmmem.get("working_set_bytes")) is int:
-        metrics.vmmem_bytes, metrics.vmmem_observed_at = vmmem["working_set_bytes"], float(observed)
-    elif previous:
-        metrics.vmmem_bytes, metrics.vmmem_observed_at = previous.vmmem_bytes, previous.vmmem_observed_at
-    metrics.vmmem_attempted_at = float(attempted) if type(attempted) in (int, float) else 0.0
-    snapshot = build_snapshot(settings.project_roots)
-    clock_ticks = os.sysconf("SC_CLK_TCK")
-    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks)
-    raw_condition_since = state.get("condition_since", {})
-    condition_since: dict[str, float] = {}
-    if isinstance(raw_condition_since, dict):
-        for key, value in raw_condition_since.items():
+def _normalize_agent_gpu(host: object, timestamp: float) -> dict | None:
+    """Convert fresh Windows Go agent GPU metrics into the unified metrics.gpu shape."""
+    if (not isinstance(host, dict) or host.get("status") != "ok"
+            or not isinstance(host.get("gpu"), dict)
+            or host["gpu"].get("status") != "ok"
+            or not isinstance(host["gpu"].get("devices"), list)):
+        return None
+    observed_gpu = host.get("observed_at") or timestamp
+    norm_devices = []
+    for dev in host["gpu"]["devices"][:16]:
+        if not isinstance(dev, dict):
+            continue
+        used_mib = dev.get("memory_used_mib")
+        total_mib = dev.get("memory_total_mib")
+        norm_devices.append({
+            "name": str(dev.get("name") or "")[:80],
+            "memory_used_bytes": int(used_mib * 2**20) if isinstance(used_mib, (int, float)) else dev.get("memory_used_bytes"),
+            "memory_total_bytes": int(total_mib * 2**20) if isinstance(total_mib, (int, float)) else dev.get("memory_total_bytes"),
+            "utilization_percent": dev.get("util_percent", dev.get("utilization_percent")),
+            **({"temperature_c": dev["temperature_c"]} if isinstance(dev.get("temperature_c"), (int, float)) else {}),
+        })
+    return {
+        "status": "ok",
+        "attempted_at": timestamp,
+        "observed_at": float(observed_gpu),
+        "devices": norm_devices,
+        "source": "windows-agent",
+    }
+
+
+def _parse_condition_since(state: dict[str, object], sample_gap: bool) -> dict[str, float]:
+    if sample_gap:
+        return {}
+    raw = state.get("condition_since", {})
+    out: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
             try:
-                condition_since[str(key)] = float(value)
+                out[str(key)] = float(value)
             except (TypeError, ValueError):
                 continue
-    sample_gap = previous is None or (
-        metrics.timestamp < previous.timestamp
-        or metrics.timestamp - previous.timestamp > max(1, 2 * settings.interval_seconds)
-    )
-    if sample_gap:
-        condition_since = {}
-    now = metrics.timestamp
-    host_unobservable_since = 0.0
-    if isinstance(metrics.host, dict) and metrics.host.get("schema"):
-        if metrics.host.get("status") == "ok":
-            host_unobservable_since = 0.0
-        else:
-            prev_unobs = _state_float(state, "host_unobservable_since")
-            host_unobservable_since = prev_unobs if 0 < prev_unobs <= now else now
-    previous_critical = {
-        key for key in condition_since if key.startswith("critical.")
-    }
-    oom_victims = (
-        oom_kill_victims(previous.timestamp)
-        if previous and metrics.oom_kills > previous.oom_kills
-        else []
-    )
-    evaluation = evaluate(
-        metrics, snapshot, settings, previous, condition_since, oom_victims,
-        previous_critical=previous_critical,
-        host_unobservable_since=host_unobservable_since,
-    )
+    return out
 
-    old_severity = str(state.get("severity", "normal"))
-    old_notified_severity = str(state.get("notified_severity", old_severity))
-    raw_old_reasons = state.get("reasons", [])
-    old_reasons = [str(reason) for reason in raw_old_reasons] if isinstance(raw_old_reasons, list) else []
-    raw_notified_reasons = state.get("notified_reasons", old_reasons)
-    notified_reasons = (
-        [str(reason) for reason in raw_notified_reasons]
-        if isinstance(raw_notified_reasons, list)
-        else old_reasons
-    )
-    last_alert = _state_float(state, "last_alert")
-    last_email_status = _state_float(state, "last_email_status")
-    last_email_success = _state_float(state, "last_email_success")
-    raw_channel_errors = state.get("last_channel_errors", {})
-    channel_errors = (
-        {str(key): str(value) for key, value in raw_channel_errors.items()
-         if str(value) not in SKIPPED_DETAILS}
-        if isinstance(raw_channel_errors, dict)
-        else {}
-    )
-    last_email_hour_slot = str(state.get("last_email_hour_slot", "") or "")
-    last_slot_time = _last_email_slot_time(last_email_hour_slot, settings)
-    if last_slot_time is not None and last_slot_time > now:
-        evaluation.observations.append('미래 heartbeat 처리 기록을 현재 스케줄로 재평가합니다.')
-    normal_since = 0.0 if sample_gap else _state_float(state, "normal_since")
-    abnormal_since = _state_float(state, "abnormal_since")
-    recovery_from_severity = (
-        old_severity if old_severity != "normal" else old_notified_severity
-    )
-    recovery_from_reasons = old_reasons if old_severity != "normal" else notified_reasons
+
+def _apply_unobserved_holds(
+    evaluation: Evaluation,
+    metrics: SystemMetrics,
+    settings: Settings,
+    state: dict[str, object],
+    recovery_from_severity: str,
+    recovery_from_reasons: list[str],
+    sample_gap: bool,
+    now: float,
+    normal_since: float,
+) -> tuple[dict, float, float]:
+    """Hold PSI, disk, and Windows host alerts when their latest observation is missing."""
     previous_psi_alert = state.get("psi_alert")
     if not isinstance(previous_psi_alert, dict):
         psi_reasons = [r for r in recovery_from_reasons if "PSI" in r]
@@ -848,18 +859,21 @@ def sample(settings: Settings, persist: bool = True,
         elif not psi_pending:
             remaining = max(1, math.ceil(settings.recovery_sustain_seconds - (now - psi_normal_since)))
             evaluation.pending_reasons.append(f"PSI 정상 상태 확인 중 ({remaining}초 남음)")
+
     disks_by_id = {disk["id"]: disk for disk in metrics.disks if disk.get("kind") == "windows"}
     configured_drives = {drive.rstrip(':').upper() + ':' for drive in settings.disk_drives}
-    missing_disk_reasons = [reason for reason in recovery_from_reasons
-        if any(reason.startswith(f'{drive} 디스크 ') and
-               disks_by_id.get(drive, {}).get('status') != 'ok'
-               for drive in configured_drives)]
+    missing_disk_reasons = [
+        reason for reason in recovery_from_reasons
+        if any(reason.startswith(f'{drive} 디스크 ') and disks_by_id.get(drive, {}).get('status') != 'ok'
+               for drive in configured_drives)
+    ]
     if missing_disk_reasons and recovery_from_severity != 'normal':
         if recovery_from_severity == 'critical' or evaluation.severity == 'normal':
             evaluation.severity = recovery_from_severity
         evaluation.reasons.extend(r for r in missing_disk_reasons if r not in evaluation.reasons)
         evaluation.pending_reasons.append('디스크 관측 재개 후 정상 확인 필요')
         normal_since = 0.0
+
     from .incidents import _host_limits_off, _unobserved
     reason_severity = state.get("reason_severity") if isinstance(state.get("reason_severity"), dict) else {}
     missing_host_reasons = []
@@ -877,13 +891,115 @@ def sample(settings: Settings, persist: bool = True,
         evaluation.reasons.extend(r for r in missing_host_reasons if r not in evaluation.reasons)
         evaluation.pending_reasons.append('Windows 관측 재개 후 정상 확인 필요')
         normal_since = 0.0
+    return psi_alert, psi_normal_since, normal_since
+
+
+def _persist_incidents(settings: Settings, evaluation: Evaluation, snapshot: ProcessSnapshot,
+                       metrics: SystemMetrics, now: float) -> None:
+    from .incidents import DamagedStore, atomic_write, read_store, reconcile, set_damage_aside
+    incident_path = settings.state_path / 'incidents.json'
+    try:
+        try:
+            previous_incidents = read_store(incident_path)
+        except DamagedStore:
+            aside = set_damage_aside(incident_path, now)
+            print(f'incident store was unreadable; kept as {aside.name} and restarted', flush=True)
+            previous_incidents = read_store(incident_path)
+        damaged = previous_incidents.pop('damaged_rows', None)
+        if damaged:
+            aside = set_damage_aside(incident_path, now, rows=damaged)
+            print(f'{len(damaged)} damaged incident row(s) kept in {aside.name}', flush=True)
+        active_keys = {c['key'] for c in evaluation.conditions}
+        pending = [{'key': key} for key in evaluation.condition_since if key not in active_keys]
+        atomic_write(incident_path, reconcile(previous_incidents, evaluation.conditions, snapshot,
+                                              metrics, settings, pending=pending))
+    except (OSError, ValueError):
+        print('incident storage unavailable; resource sample retained', flush=True)
+
+
+def sample(settings: Settings, persist: bool = True,
+           shared_dir: Path = SHARED_DIR, incident_mode: bool = False) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
+    state_path = settings.state_path / "state.json"
+    state = load_state(state_path)
+    newer = state.get("version", STATE_VERSION)
+    if type(newer) is not int or newer > STATE_VERSION:
+        state = {}
+    previous = _metrics_from_state(state)
+    metrics = read_system_metrics(previous)
+    previous_host = previous.host if previous else {}
+    metrics.disks = read_disks(
+        settings.disk_drives, settings.wsl_vhd_path or detected_vhd_path(previous_host),
+        previous.disks if previous else None, interval=settings.disk_refresh_seconds,
+    )
+    metrics.host = read_host_snapshot(previous_host, interval=settings.host_memory_refresh_seconds)
+    agent_gpu = _normalize_agent_gpu(metrics.host, metrics.timestamp)
+    metrics.gpu = agent_gpu if agent_gpu is not None else read_gpu(
+        previous.gpu if previous else None, interval=settings.host_memory_refresh_seconds,
+    )
+    vmmem = metrics.host.get("vmmem") if isinstance(metrics.host.get("vmmem"), dict) else None
+    observed, attempted = metrics.host.get("observed_at"), metrics.host.get("attempted_at")
+    if vmmem and type(observed) in (int, float) and type(vmmem.get("working_set_bytes")) is int:
+        metrics.vmmem_bytes, metrics.vmmem_observed_at = vmmem["working_set_bytes"], float(observed)
+    elif previous:
+        metrics.vmmem_bytes, metrics.vmmem_observed_at = previous.vmmem_bytes, previous.vmmem_observed_at
+    metrics.vmmem_attempted_at = float(attempted) if type(attempted) in (int, float) else 0.0
+
+    snapshot = build_snapshot(settings.project_roots)
+    clock_ticks = os.sysconf("SC_CLK_TCK")
+    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks)
+    sample_gap = previous is None or (
+        metrics.timestamp < previous.timestamp
+        or metrics.timestamp - previous.timestamp > max(1, 2 * settings.interval_seconds)
+    )
+    condition_since = _parse_condition_since(state, sample_gap)
+    now = metrics.timestamp
+    host_unobservable_since = 0.0
+    if isinstance(metrics.host, dict) and metrics.host.get("schema") and metrics.host.get("status") != "ok":
+        prev_unobs = _state_float(state, "host_unobservable_since")
+        host_unobservable_since = prev_unobs if 0 < prev_unobs <= now else now
+    previous_critical = {key for key in condition_since if key.startswith("critical.")}
+    oom_victims = (
+        oom_kill_victims(previous.timestamp)
+        if previous and metrics.oom_kills > previous.oom_kills
+        else []
+    )
+    service_leaks = read_service_leaks(shared_dir, now)
+    evaluation = evaluate(
+        metrics, snapshot, settings, previous, condition_since, oom_victims,
+        previous_critical=previous_critical,
+        host_unobservable_since=host_unobservable_since,
+        service_leaks=service_leaks,
+    )
+
+    old_severity = str(state.get("severity", "normal"))
+    old_notified_severity = str(state.get("notified_severity", old_severity))
+    old_reasons = [str(r) for r in state.get("reasons", [])] if isinstance(state.get("reasons"), list) else []
+    raw_notified = state.get("notified_reasons", old_reasons)
+    notified_reasons = [str(r) for r in raw_notified] if isinstance(raw_notified, list) else old_reasons
+    last_alert = _state_float(state, "last_alert")
+    last_email_status = _state_float(state, "last_email_status")
+    last_email_success = _state_float(state, "last_email_success")
+    raw_channel_errors = state.get("last_channel_errors", {})
+    channel_errors = (
+        {str(k): str(v) for k, v in raw_channel_errors.items() if str(v) not in SKIPPED_DETAILS}
+        if isinstance(raw_channel_errors, dict) else {}
+    )
+    last_email_hour_slot = str(state.get("last_email_hour_slot", "") or "")
+    last_slot_time = _last_email_slot_time(last_email_hour_slot, settings)
+    if last_slot_time is not None and last_slot_time > now:
+        evaluation.observations.append('미래 heartbeat 처리 기록을 현재 스케줄로 재평가합니다.')
+    normal_since = 0.0 if sample_gap else _state_float(state, "normal_since")
+    abnormal_since = _state_float(state, "abnormal_since")
+    recovery_from_severity = old_severity if old_severity != "normal" else old_notified_severity
+    recovery_from_reasons = old_reasons if old_severity != "normal" else notified_reasons
+    reason_severity = state.get("reason_severity") if isinstance(state.get("reason_severity"), dict) else {}
+
+    psi_alert, psi_normal_since, normal_since = _apply_unobserved_holds(
+        evaluation, metrics, settings, state,
+        recovery_from_severity, recovery_from_reasons, sample_gap, now, normal_since,
+    )
     evaluation, normal_since, _recovery_ready = stabilize_recovery(
-        evaluation,
-        recovery_from_severity,
-        recovery_from_reasons,
-        now,
-        normal_since,
-        settings,
+        evaluation, recovery_from_severity, recovery_from_reasons, now, normal_since, settings,
     )
     if evaluation.severity == "normal":
         abnormal_since = 0.0
@@ -929,28 +1045,10 @@ def sample(settings: Settings, persist: bool = True,
             from .hostbridge import write_wsl_heartbeat
             distro_name = metrics.host.get("distro", "") if isinstance(metrics.host, dict) else ""
             write_wsl_heartbeat(now, evaluation.severity, settings.interval_seconds, distro=str(distro_name or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"heartbeat write error={type(exc).__name__}", flush=True)
         if incident_mode:
-            from .incidents import DamagedStore, atomic_write, read_store, reconcile, set_damage_aside
-            incident_path = settings.state_path / 'incidents.json'
-            try:
-                try:
-                    previous_incidents = read_store(incident_path)
-                except DamagedStore:
-                    aside = set_damage_aside(incident_path, now)
-                    print(f'incident store was unreadable; kept as {aside.name} and restarted', flush=True)
-                    previous_incidents = read_store(incident_path)
-                damaged = previous_incidents.pop('damaged_rows', None)
-                if damaged:
-                    aside = set_damage_aside(incident_path, now, rows=damaged)
-                    print(f'{len(damaged)} damaged incident row(s) kept in {aside.name}', flush=True)
-                active_keys = {c['key'] for c in evaluation.conditions}
-                pending = [{'key': key} for key in evaluation.condition_since if key not in active_keys]
-                atomic_write(incident_path, reconcile(previous_incidents, evaluation.conditions, snapshot,
-                                                      metrics, settings, pending=pending))
-            except (OSError, ValueError):
-                print('incident storage unavailable; resource sample retained', flush=True)
+            _persist_incidents(settings, evaluation, snapshot, metrics, now)
     return metrics, snapshot, evaluation
 
 
@@ -1120,8 +1218,9 @@ def send_weekly_report(settings: Settings, now: float | None = None) -> bool:
     entry: dict[str, object] = {"slot": slot, "sent_at": current, "status": "sending",
                                "attempts": attempts + 1, "next_attempt_at": current + WEEKLY_RETRY_SECONDS,
                                "results": {}}
-    save_state(path, entry, durable=True)
+    # Build the report before persisting status='sending' so a transient DB read error never burns the week's slot.
     title, text, html_message = build_weekly_report(settings.state_path, current)
+    save_state(path, entry, durable=True)
     results = Notifier(settings).send(title, text, "report", channels={"gmail", "discord", "webhook"},
                                       html_message=html_message)
     _log_notification_results(results)
@@ -1219,6 +1318,7 @@ def _run_locked(settings: Settings) -> None:
             config_mtime = latest_mtime
             try:
                 settings = _reload_settings(settings, Settings.load(settings.config_path))
+                deliveries.update_settings(settings)
                 print("config reloaded", flush=True)
                 _log_config_warnings(settings)
             except Exception as exc:
@@ -1226,7 +1326,7 @@ def _run_locked(settings: Settings) -> None:
         started = time.monotonic()
         try:
             metrics, snapshot, evaluation = sample(settings, incident_mode=True)
-            deliveries.engine.settings = settings
+            deliveries.update_settings(settings)
             last_history, last_disk_history = record_history(
                 settings, metrics, snapshot, evaluation, last_history, last_disk_history
             )

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const SchemaVersion = 1
+const AgentVersion = "0.4.2"
 
 type OSInfo struct {
 	TotalKB *uint64 `json:"total_kb"`
@@ -96,11 +98,15 @@ func WriteAtomic(path string, value any) error {
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	var renameErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
 	}
-	return nil
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 func U64Ptr(v uint64) *uint64 {

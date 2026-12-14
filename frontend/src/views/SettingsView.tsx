@@ -43,6 +43,7 @@ export function SettingsView() {
   // Push browser state
   const [pushRegistered, setPushRegistered] = useState<boolean | null>(null);
   const [pushBusy, setPushBusy] = useState(false);
+  const [bundleBusy, setBundleBusy] = useState(false);
   const [deviceLabel, setDeviceLabel] = useState(() => navigator.userAgent.includes('Mobile') ? '모바일 브라우저' : 'PC 브라우저');
 
   useEffect(() => {
@@ -244,6 +245,27 @@ export function SettingsView() {
       showNotice(res.message, 'ok');
     } catch (err) {
       showNotice(err instanceof Error ? err.message : '푸시 테스트 실패', 'crit');
+    }
+  };
+
+  const downloadSupportBundle = async () => {
+    setBundleBusy(true);
+    try {
+      const data = await apiGet<Record<string, unknown>>('/api/support-bundle');
+      const blob = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `wrg-support-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showNotice('비밀값이 자동 마스킹된 진단 번들을 다운로드했습니다.', 'ok');
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '진단 번들 생성 실패', 'crit');
+    } finally {
+      setBundleBusy(false);
     }
   };
 
@@ -560,7 +582,19 @@ export function SettingsView() {
           <section class="card">
             <div class="card-head">
               <h2>설치·구성 진단</h2>
+              <button
+                type="button"
+                id="download-support-bundle"
+                class="btn btn-secondary btn-sm"
+                disabled={bundleBusy}
+                onClick={() => void downloadSupportBundle()}
+              >
+                {bundleBusy ? '번들 생성 중…' : '진단 번들 다운로드'}
+              </button>
             </div>
+            <p class="muted small">
+              진단 번들은 secrets.json·VAPID 키·푸시 endpoint·원시 프로세스 인수를 자동 제거한 JSON 요약본입니다.
+            </p>
             <dl class="kv-list">
               <div class="kv-item">
                 <dt>설정 파일</dt>

@@ -187,9 +187,10 @@ export function TimelineView() {
   }));
 
   const incidents = incStore?.incidents || [];
-  const activeIncidents = incidents.filter((i) => i.state === 'active');
-  const resolvedIncidents = incidents.filter((i) => i.state !== 'active');
+  const activeIncidents = incidents.filter((i) => i.state !== 'resolved');
+  const resolvedIncidents = incidents.filter((i) => i.state === 'resolved');
   const reasons7d = incStore?.reasons_7d || [];
+  const causeCount = (r: { episodes?: number; count?: number }) => r.episodes ?? r.count ?? 0;
   const topCause = reasons7d[0];
   const maxCauseSec = Math.max(1, ...reasons7d.map((r) => r.total_seconds || 1));
 
@@ -399,11 +400,11 @@ export function TimelineView() {
             </article>
             <article class="kpi-card">
               <span class="kpi-label">최근 7일 원인 집계</span>
-              <div class="kpi-value mono">{reasons7d.reduce((a, b) => a + b.count, 0)}건</div>
+              <div class="kpi-value mono">{reasons7d.reduce((a, b) => a + causeCount(b), 0)}건</div>
             </article>
             <article class="kpi-card">
               <span class="kpi-label">주요 원인 (7일)</span>
-              <div class="kpi-value small-val">{topCause ? `${topCause.label} (${topCause.count}회)` : '없음'}</div>
+              <div class="kpi-value small-val">{topCause ? `${topCause.label} (${causeCount(topCause)}회)` : '없음'}</div>
             </article>
           </section>
 
@@ -422,7 +423,7 @@ export function TimelineView() {
                     <div class="rank-row">
                       <strong>{r.label}</strong>
                       <span class="mono small muted">
-                        {r.count}회 · 총 {fmtDuration(r.total_seconds)}
+                        {causeCount(r)}회 · 총 {fmtDuration(r.total_seconds)}
                       </span>
                     </div>
                     <GaugeBar percent={(r.total_seconds / maxCauseSec) * 100} tone="warn" label={r.label} />
@@ -445,6 +446,8 @@ export function TimelineView() {
                     <div class="incident-head">
                       <div class="cell-tags">
                         <Badge tone={inc.severity}>{severityLabel(inc.severity)}</Badge>
+                        {inc.state === 'resolving' && <Badge tone="info">회복 확인 중</Badge>}
+                        {inc.state === 'unknown' && <Badge tone="warn">관측 중단</Badge>}
                         <strong>{inc.reason}</strong>
                       </div>
                       <a
@@ -515,13 +518,13 @@ export function TimelineView() {
                   <li class="compact-row" key={inc.id}>
                     <div class="compact-main">
                       <div class="cell-tags">
-                        <Badge tone="muted">해소</Badge>
+                        <Badge tone="muted">{inc.recovery_unconfirmed ? '감시 종료' : '해소'}</Badge>
                         <Badge tone={inc.severity}>{severityLabel(inc.severity)}</Badge>
                         <strong>{inc.reason}</strong>
                       </div>
                       <span class="mono muted small">
-                        {fmtTime(inc.opened_at, true)} → {fmtTime(inc.resolved_at, true)} (
-                        {fmtDuration((inc.resolved_at || inc.updated_at) - inc.opened_at)})
+                        {fmtTime(inc.opened_at, true)} → {fmtTime(inc.resolved_at || inc.observed_at || inc.updated_at, true)} (
+                        {fmtDuration((inc.resolved_at || inc.observed_at || inc.updated_at || inc.opened_at) - inc.opened_at)})
                       </span>
                     </div>
                     <a

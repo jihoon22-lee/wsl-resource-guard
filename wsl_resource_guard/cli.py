@@ -37,7 +37,7 @@ from .processes import (
     process_start_ticks,
     signal_verified_process,
 )
-from .services import ACTIONS, cmd_services, cmd_web
+from .services import ACTIONS, ServiceError, ServiceUnavailable, cmd_services, cmd_web, request_control
 from .disks import (
     daily_disk_records,
     disk_insights,
@@ -784,6 +784,45 @@ def cmd_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_support_bundle(args: argparse.Namespace) -> int:
+    from .owner_worker import OwnerData
+    from .support_bundle import build_support_bundle
+    settings = _load_settings(args)
+    owner_data = OwnerData()
+    try:
+        settings_info = owner_data.settings_info()
+    except Exception:
+        settings_info = {}
+    state = load_state(settings.state_path / "state.json")
+    try:
+        from .incidents import read_store
+        incidents = read_store(settings.state_path / "incidents.json").get("incidents", [])
+    except Exception:
+        incidents = []
+    services_rows: list[dict] = []
+    audit_rows: list[dict] = []
+    try:
+        services_rows = request_control({"op": "list"}).get("services", [])
+        audit_rows = request_control({"op": "audit"})
+    except (ServiceUnavailable, ServiceError):
+        pass
+    bundle = build_support_bundle(
+        settings_info=settings_info,
+        state=state,
+        incidents=incidents,
+        services=services_rows,
+        audit=audit_rows if isinstance(audit_rows, list) else [],
+    )
+    rendered = json.dumps(bundle, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        out_path = Path(args.output).expanduser()
+        atomic.write_text(out_path, rendered, mode=0o600)
+        print(f"Support bundle written to {out_path}")
+    else:
+        print(rendered, end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="wrg", description="WSL memory and LLM session resource guard")
     parser.add_argument("--config", help="config.toml path")
@@ -870,6 +909,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     doctor_parser = subparsers.add_parser("doctor", help="verify runtime prerequisites")
     doctor_parser.set_defaults(func=cmd_doctor)
+
+    bundle_parser = subparsers.add_parser("support-bundle", help="export redacted diagnostic bundle JSON")
+    bundle_parser.add_argument("--output", "-o", help="output JSON path (default: stdout)")
+    bundle_parser.set_defaults(func=cmd_support_bundle)
 
     config_parser = subparsers.add_parser("config", help="show or adjust validated thresholds")
     config_subparsers = config_parser.add_subparsers(dest="config_action")

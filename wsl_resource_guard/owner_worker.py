@@ -16,6 +16,7 @@ import time
 
 from .safe_read import read_text
 
+MAX_REQUEST = 16384
 MAX_OUTPUT = 16 * 1024 * 1024
 TIMEOUT = 20
 LOG_TAILS = {'opencode-web.service': [('[OpenCode stdout]', '.local/state/opencode-web.log')]}
@@ -416,7 +417,7 @@ class ResidentOwnerWorker:
                 pass
             try:
                 proc.wait(timeout=2)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
     def close(self) -> None:
@@ -425,7 +426,7 @@ class ResidentOwnerWorker:
 
     def call(self, operation: str, args: dict | None = None):
         payload = json.dumps({'op': operation, 'args': args or {}}).encode()
-        if len(payload) > 4096:
+        if len(payload) > MAX_REQUEST:
             raise ValueError('Owner read request exceeds limit')
         frame = struct.pack('>I', len(payload)) + payload
         with self._lock:
@@ -475,7 +476,7 @@ class ResidentOwnerWorker:
 def call_owner(owner, operation: str, args: dict | None = None):
     """Spawn with credentials dropped *before* Python starts or files are opened."""
     payload = json.dumps({'op': operation, 'args': args or {}}).encode()
-    if len(payload) > 4096:
+    if len(payload) > MAX_REQUEST:
         raise ValueError('Owner read request exceeds limit')
     argv, kwargs = _launch_spec(owner, 'main')
     with subprocess.Popen(argv, **kwargs) as child:
@@ -521,7 +522,7 @@ def serve():
         if not header or len(header) < 4:
             break
         (length,) = struct.unpack('>I', header)
-        if length == 0 or length > 4096:
+        if length == 0 or length > MAX_REQUEST:
             break
         raw = stdin.read(length)
         if len(raw) < length:
@@ -546,7 +547,7 @@ def main():
     import resource
     import sys
     resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
-    request = json.loads(sys.stdin.buffer.read(4097))
+    request = json.loads(sys.stdin.buffer.read(MAX_REQUEST + 1))
     # V8 needs virtual address space even with its heap capped at 96 MiB.
     # Only this fixed, unprivileged operation gets the larger address-space cap.
     address_space = (2048 if request.get('op') == 'paseo-health' else 512) * 1024 * 1024
