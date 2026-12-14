@@ -37,7 +37,7 @@ from .processes import (
     process_start_ticks,
     signal_verified_process,
 )
-from .services import ACTIONS, cmd_services, cmd_web
+from .services import ACTIONS, ServiceError, ServiceUnavailable, cmd_services, cmd_web, request_control
 from .disks import (
     daily_disk_records,
     disk_insights,
@@ -785,7 +785,6 @@ def cmd_once(args: argparse.Namespace) -> int:
 
 
 def cmd_support_bundle(args: argparse.Namespace) -> int:
-    from . import atomic
     from .owner_worker import OwnerData
     from .support_bundle import build_support_bundle
     settings = _load_settings(args)
