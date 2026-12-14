@@ -346,6 +346,13 @@ def create_app(
     async def settings_view(request: Request) -> Response:
         return JSONResponse(await call_control({'op': 'settings'}))
 
+    async def support_bundle(request: Request) -> Response:
+        data = await call_control({'op': 'support-bundle'})
+        return JSONResponse(
+            data,
+            headers={'Content-Disposition': 'attachment; filename="wrg-support-bundle.json"'},
+        )
+
     async def config_request(request: Request) -> Response:
         return JSONResponse(await call_control({'op': 'config-request', 'id': request.query_params.get('id')}))
 
@@ -779,6 +786,7 @@ def create_app(
         Route('/api/actions/{identifier}/escalate', action_escalate, methods=['POST']),
         Route('/api/actions/{identifier}', action_status, methods=['GET']),
         Route('/api/settings', settings_view, methods=['GET']),
+        Route('/api/support-bundle', support_bundle, methods=['GET']),
         Route('/api/settings/request', config_request, methods=['GET']),
         Route('/api/settings/change', settings_change, methods=['POST']),
         Route('/api/settings/batch', settings_batch, methods=['POST']),

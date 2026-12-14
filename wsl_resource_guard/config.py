@@ -25,6 +25,47 @@ def default_secrets_path() -> Path:
 
 QUIET_HOURS_RE = re.compile(r"^([01]?\d|2[0-3])(:[0-5]\d)?-([01]?\d|2[0-3])(:[0-5]\d)?$")
 
+# Canonical channel names accepted by alert_routing_warning / alert_routing_critical.
+VALID_ROUTING_CHANNELS = frozenset({"push", "windows_toast", "gmail", "discord", "webhook"})
+_ROUTING_ALIASES = {"toast": "windows_toast"}
+
+
+def parse_channel_routing(raw: str) -> str:
+    """Normalize comma-separated channel names (empty string = all enabled channels)."""
+    text = raw.strip()
+    if not text:
+        return ""
+    seen: list[str] = []
+    for part in text.split(","):
+        token = part.strip().lower()
+        if not token:
+            continue
+        token = _ROUTING_ALIASES.get(token, token)
+        if token not in VALID_ROUTING_CHANNELS:
+            allowed = ", ".join(sorted(VALID_ROUTING_CHANNELS))
+            raise ValueError(f"허용된 채널({allowed})의 쉼표 구분 목록이 필요합니다.")
+        if token not in seen:
+            seen.append(token)
+    return ",".join(seen)
+
+
+def allowed_channels_for_severity(settings: "Settings", severity: str) -> set[str] | None:
+    """Return allowed channel set for `severity`, or None when all enabled channels apply."""
+    if severity == "critical":
+        spec = settings.alert_routing_critical
+    elif severity == "warning":
+        spec = settings.alert_routing_warning
+    else:
+        return None
+    normalized = spec.strip()
+    if not normalized:
+        return None
+    return {
+        _ROUTING_ALIASES.get(tok.strip().lower(), tok.strip().lower())
+        for tok in normalized.split(",")
+        if tok.strip()
+    }
+
 # key: (kind, minimum, maximum, 설명) — kind는 int/float/bool/quiet
 CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "warning_available_gib": ("float", 0.1, 1024, "Warning: 가용 RAM 임계값 (GiB)"),
@@ -63,6 +104,8 @@ CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "critical_psi_sustain_seconds": ("int", 5, 600, "Critical PSI 지속 시간 (초)"),
     "warning_swap_out_sustain_seconds": ("int", 5, 600, "swap-out 경보 지속 시간 (초)"),
     "alert_quiet_hours": ("quiet", 0, 0, "Warning 재알림 억제 시간대 HH[:MM]-HH[:MM] (빈 값=해제)"),
+    "alert_routing_warning": ("channels", 0, 0, "Warning 경보 채널 필터 (예: push,discord · 빈 값=활성 채널 전체)"),
+    "alert_routing_critical": ("channels", 0, 0, "Critical 경보 채널 필터 (예: push,gmail,windows_toast · 빈 값=활성 채널 전체)"),
     "email_heartbeat_enabled": ("bool", 0, 0, "정기 이메일 heartbeat 사용"),
     "email_heartbeat_minute": ("int", 0, 59, "heartbeat 발송 분"),
     "windows_toast_enabled": ("bool", 0, 0, "Windows 토스트 알림 사용"),
@@ -139,6 +182,8 @@ CONFIG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "recovery_sustain_seconds",
         "recovery_notifications",
         "alert_quiet_hours",
+        "alert_routing_warning",
+        "alert_routing_critical",
         "email_heartbeat_enabled",
         "email_heartbeat_minute",
         "windows_toast_enabled",
@@ -208,6 +253,8 @@ def parse_config_value(key: str, raw: str):
         if raw and not QUIET_HOURS_RE.fullmatch(raw):
             raise ValueError("HH[:MM]-HH[:MM] 형식이 필요합니다. 예: 23-08, 23:30-07:15")
         return raw
+    if kind == "channels":
+        return parse_channel_routing(raw)
     try:
         value = int(raw) if kind == "int" else float(raw)
     except ValueError:
@@ -229,6 +276,10 @@ def coerce_config_value(key: str, value: Any):
             if isinstance(value, str) and (not value or QUIET_HOURS_RE.fullmatch(value)):
                 return value
             raise ValueError("HH[:MM]-HH[:MM] 형식의 문자열이 필요합니다.")
+        if kind == "channels":
+            if isinstance(value, str):
+                return parse_channel_routing(value)
+            raise ValueError("쉼표 구분 채널 문자열이 필요합니다.")
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("숫자 값이 필요합니다.")
         # Check bounds before conversion: TOML integers may overflow a float.
@@ -533,6 +584,8 @@ class Settings:
     # Warning reminder suppression window, e.g. "23-08" or "23:30-07:15".
     # State transitions and critical alerts are never suppressed.
     alert_quiet_hours: str = ""
+    alert_routing_warning: str = ""
+    alert_routing_critical: str = ""
     email_heartbeat_enabled: bool = False
     email_heartbeat_minute: int = 0
     # Retained for compatibility with existing configuration files. Heartbeats

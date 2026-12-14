@@ -231,8 +231,13 @@ class Delivery:
                 entry = {'revision': row['revision'], 'next_reminder_at': now + interval, 'alerted_at': now,
                          'state': row['state'], 'destinations': {}, 'recovery_keys': recovery_keys}
                 records[row['id']] = entry
+            from .config import allowed_channels_for_severity
+            routed_channels = allowed_channels_for_severity(self.settings, row['severity'])
             for key, destination in destinations.items():
-                if row['state'] == 'resolved' and key not in entry.get('recovery_keys', []):
+                if row['state'] == 'resolved':
+                    if key not in entry.get('recovery_keys', []):
+                        continue
+                elif routed_channels is not None and destination['channel'] not in routed_channels:
                     continue
                 if key not in entry['destinations'] and len(entry['destinations']) >= 48:
                     oldest = min(entry['destinations'], key=lambda k: entry['destinations'][k].get('attempted_at', 0))

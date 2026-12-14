@@ -460,6 +460,7 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
         on_disk = '.disk.' in condition['key']
         on_host_unobs = condition['key'].endswith('host_unobservable')
         on_host = '.host_' in condition['key'] and not on_host_unobs
+        on_service_leak = '.service_leak.' in condition['key']
         vhd = _vhd_share(_disk_row(condition, metrics), metrics) if on_disk else None
         row.update(state='active', severity=condition['severity'], reason=condition['reason'],
                    observed_at=now, normal_since=None, targets=targets,
@@ -472,6 +473,7 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
                              **({'host': _host_evidence(metrics)} if on_host or on_host_unobs else {})},
                    stale=_unobserved({'key': key}, metrics),
                    guidance=('Windows 호스트 상태를 일정 시간 이상 읽지 못했습니다. Windows 동반 에이전트 또는 WSL interop 상태를 확인하세요.' if on_host_unobs else
+                             '등록된 서비스의 메모리가 수 시간 이상 꾸준히 증가했습니다. 서비스 화면에서 로그와 메모리 추이를 확인하고 필요하면 재시작하세요.' if on_service_leak else
                              _disk_guidance(vhd) if on_disk else _host_guidance(metrics) if on_host else '현재 측정에서는 가용 RAM과 PSI가 압박 기준 안에 있습니다. 작업을 사용 중이면 유지하며 추이를 확인하세요.' if benign_memory else
                              '자원 압박이 관측됐습니다. 저장할 작업과 주요 점유 대상을 확인하세요.' if pressure else
                              '자원 기준을 넘었습니다. 점유량만으로 작업 중단이나 누수를 단정하지 않습니다.'))
@@ -574,6 +576,9 @@ def incident_message(row: dict, origin: str) -> tuple[str, str, str]:
         # A drive is not an agent session: say what it is and which one.
         label = closed or '디스크 여유 부족'
         names = [row['key'].split(':', 1)[0].split('.', 1)[1] + ':']
+    elif str(row.get('key', '')).startswith('service_leak.'):
+        label = closed or '서비스 메모리 누수 의심'
+        names = [row['key'].split(':', 1)[0].split('.', 1)[1]]
     title = f"{label} · {' / '.join(names) or 'WSL'}"
     shared = any(t.get('kind') == 'shared_runtime' for t in row.get('targets', []))
     body = row['reason'] + ('\n여러 작업이 연결된 공용 실행기가 포함됩니다.' if shared else '')

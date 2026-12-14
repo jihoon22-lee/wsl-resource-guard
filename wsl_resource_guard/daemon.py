@@ -48,6 +48,38 @@ def read_snooze_until(shared_dir: Path = SHARED_DIR, now: float | None = None) -
     return until if current < until <= current + 86400 + 60 else 0.0
 
 
+def read_service_leaks(shared_dir: Path = SHARED_DIR, now: float | None = None) -> list[dict]:
+    """Fresh service memory leak detections written by the root controller."""
+    try:
+        data = json.loads(read_text(shared_dir / "service-leaks.json", max_bytes=65536))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    updated = data.get("updated_at")
+    current = time.time() if now is None else now
+    if type(updated) not in (int, float) or not (-60 <= current - float(updated) <= 900):
+        return []
+    raw_leaks = data.get("leaks")
+    if not isinstance(raw_leaks, list):
+        return []
+    result: list[dict] = []
+    for item in raw_leaks[:32]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        if (type(item.get("from_bytes")) in (int, float)
+                and type(item.get("to_bytes")) in (int, float)
+                and type(item.get("hours")) in (int, float)):
+            result.append({
+                "id": item["id"][:80],
+                "name": str(item.get("name") or item["id"])[:80],
+                "from_bytes": float(item["from_bytes"]),
+                "to_bytes": float(item["to_bytes"]),
+                "hours": float(item["hours"]),
+            })
+    return result
+
+
 @dataclass(slots=True)
 class Evaluation:
     severity: str
@@ -181,6 +213,7 @@ def evaluate(
     *,
     previous_critical: set[str] | None = None,
     host_unobservable_since: float = 0.0,
+    service_leaks: list[dict] | None = None,
 ) -> Evaluation:
     conditions: list[AlertCondition] = []
     observations: list[str] = []
@@ -337,6 +370,23 @@ def evaluate(
                 f"MCP 트리 {snapshot.mcp_count}개(프로세스 {snapshot.mcp_process_count}개), "
                 f"RSS {snapshot.mcp_rss_kib / KIB_PER_GIB:.2f} GiB",
                 settings.process_warning_sustain_seconds,
+            )
+        )
+
+    for leak in service_leaks or []:
+        sid = str(leak.get("id") or "")
+        if not sid:
+            continue
+        name = str(leak.get("name") or sid)
+        from_gib = float(leak.get("from_bytes") or 0) / 2**30
+        to_gib = float(leak.get("to_bytes") or 0) / 2**30
+        hours = float(leak.get("hours") or 0)
+        conditions.append(
+            AlertCondition(
+                f"warning.service_leak.{sid}",
+                "warning",
+                f"서비스 메모리 지속 증가 · {name} ({from_gib:.2f} → {to_gib:.2f} GiB / {hours:.1f}시간)",
+                sustain_seconds=0,
             )
         )
 
@@ -814,10 +864,12 @@ def sample(settings: Settings, persist: bool = True,
         if previous and metrics.oom_kills > previous.oom_kills
         else []
     )
+    service_leaks = read_service_leaks(shared_dir, now)
     evaluation = evaluate(
         metrics, snapshot, settings, previous, condition_since, oom_victims,
         previous_critical=previous_critical,
         host_unobservable_since=host_unobservable_since,
+        service_leaks=service_leaks,
     )
 
     old_severity = str(state.get("severity", "normal"))

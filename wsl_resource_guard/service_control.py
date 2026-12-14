@@ -667,17 +667,20 @@ class Controller:
         if not ids:
             return []
         fmt = '\t'.join('{{json ' + field + '}}' for field in
-                        ('.Id', '.Name', '.State', '.HostConfig.RestartPolicy', '.Config.Labels'))
+                        ('.Id', '.Name', '.State', '.HostConfig.RestartPolicy', '.Config.Labels', '.RestartCount'))
         output = self.run('docker', 'inspect', '--format', fmt, *ids)
         result = []
         for line in output.splitlines():
-            identifier, name, state, policy, labels = map(json.loads, line.split('\t'))
+            parts = line.split('\t')
+            identifier, name, state, policy, labels = map(json.loads, parts[:5])
+            restart_count = int(json.loads(parts[5])) if len(parts) >= 6 else 0
             if not re.fullmatch('[a-f0-9]{64}', identifier):
                 raise ControlError('잘못된 Docker 컨테이너 ID입니다.')
             if str(labels.get('com.docker.compose.oneoff', '')).lower() == 'true':
                 continue
             result.append({'id': identifier, 'name': name.lstrip('/'), 'state': state,
-                           'policy': policy.get('Name', 'no'), 'labels': labels})
+                           'policy': policy.get('Name', 'no'), 'labels': labels,
+                           'restart_count': restart_count})
         return result
 
     def discover(self) -> list[dict]:
@@ -796,22 +799,47 @@ class Controller:
                                     'active' if running == len(group) else 'inactive')
                     row['detail'] = f'{running}/{len(group)} 컨테이너 실행'
                     row['registered'] = True
-                    row['containers'] = [{'name': c['name'], 'state': c['state']['Status'],
-                                          'health': c['state'].get('Health', {}).get('Status', ''),
-                                          'restart_policy': c['policy']} for c in group]
-                    row['drift'] = any((c['policy'] != 'no') != bool(entry['autostart']) for c in group)
-                    row['error'] = docker_error or ('Docker 재시작 정책이 설정과 다릅니다. 자동 실행 설정을 다시 적용하세요.' if row['drift'] else '')
                     memory = 0
                     found = False
+                    container_rows = []
                     for c in group:
+                        c_mem: int | None = None
                         for path in (Path('/sys/fs/cgroup/system.slice') / f"docker-{c['id']}.scope/memory.current",
                                      Path('/sys/fs/cgroup/docker') / c['id'] / 'memory.current'):
                             try:
-                                memory += int(path.read_text())
+                                c_mem = int(path.read_text())
+                                memory += c_mem
                                 found = True
                                 break
                             except (OSError, ValueError):
                                 pass
+                        health_obj = c['state'].get('Health') if isinstance(c['state'].get('Health'), dict) else {}
+                        health_status = str(health_obj.get('Status', ''))
+                        health_log: list[str] = []
+                        if health_status in ('unhealthy', 'starting') and isinstance(health_obj.get('Log'), list):
+                            for entry_log in health_obj['Log'][-3:]:
+                                if not isinstance(entry_log, dict):
+                                    continue
+                                code = entry_log.get('ExitCode')
+                                out_txt = ' '.join(str(entry_log.get('Output') or '').split())
+                                clean = ''.join(ch for ch in out_txt if ch.isprintable())[:160]
+                                if clean or code is not None:
+                                    health_log.append(f"exit {code}: {clean}" if clean else f"exit {code}")
+                        c_row: dict[str, object] = {
+                            'name': c['name'],
+                            'state': c['state']['Status'],
+                            'health': health_status,
+                            'restart_policy': c['policy'],
+                            'restart_count': int(c.get('restart_count') or 0),
+                        }
+                        if c_mem is not None:
+                            c_row['memory_bytes'] = c_mem
+                        if health_log:
+                            c_row['health_log'] = health_log
+                        container_rows.append(c_row)
+                    row['containers'] = container_rows
+                    row['drift'] = any((c['policy'] != 'no') != bool(entry['autostart']) for c in group)
+                    row['error'] = docker_error or ('Docker 재시작 정책이 설정과 다릅니다. 자동 실행 설정을 다시 적용하세요.' if row['drift'] else '')
                     row['memory_bytes'] = memory if found else None
                     row['autostart_label'] = 'enabled' if entry['autostart'] else 'disabled'
                     if entry.get('launcher'):
@@ -1347,6 +1375,11 @@ class Controller:
         with self._state_lock:
             self._leaks_cache = None
             self._leaks_at = 0.0
+        try:
+            leaks = self.service_memory_leaks()
+            self.write_shared('service-leaks.json', {'updated_at': time.time(), 'leaks': leaks})
+        except (OSError, KeyError, ControlError):
+            pass
 
     def service_memory_history(self, limit: int = 1440) -> list:
         """Chronological per-service memory samples (default: last ~24h at 1/min)."""
@@ -1793,6 +1826,32 @@ class Controller:
         result['config_request'] = self.config_request_status()
         return result
 
+    def support_bundle(self) -> dict:
+        from .support_bundle import build_support_bundle
+        from .storage import ControllerDB
+        settings_data = self.settings_info()
+        state = self._owner_context().get('state') or {}
+        try:
+            incidents = self.incidents().get('incidents', [])
+        except ControlError:
+            incidents = []
+        try:
+            services = self.snapshot().get('services', [])
+        except ControlError:
+            services = []
+        audit_rows = (
+            ControllerDB(self.registry.parent).query_audit(30)
+            if ControllerDB.exists(self.registry.parent) else []
+        )
+        return build_support_bundle(
+            settings_info=settings_data,
+            state=state,
+            incidents=incidents,
+            services=services,
+            audit=audit_rows,
+            leaks=self.service_memory_leaks(),
+        )
+
     def audit(self, request: dict, uid: int, error: str = '', result: object = None) -> None:
         # Record identifiers and outcome only; never persist logs, commands, or secrets.
         record = {'time': datetime.now(timezone.utc).isoformat(), 'uid': uid,
@@ -1871,6 +1930,8 @@ class Controller:
             return downsample_service_memory(self.service_memory_history())
         if op == 'settings':
             return self.settings_info()
+        if op == 'support-bundle':
+            return self.support_bundle()
         if op == 'config-request':
             return self.config_request_status(request.get('id'))
         if op == 'docker-df':

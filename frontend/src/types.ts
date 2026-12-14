@@ -505,7 +505,7 @@ export interface ActionRecord {
 export interface ConfigRule {
   key: string;
   value: number | string | boolean | null;
-  kind: 'int' | 'float' | 'bool' | 'quiet';
+  kind: 'int' | 'float' | 'bool' | 'quiet' | 'channels';
   editable: boolean;
   min: number | null;
   max: number | null;

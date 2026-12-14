@@ -1,4 +1,6 @@
 import type { ComponentChildren } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
+import { Modal } from './Ui';
 import { currentRoute, navigate, type PrimaryRoute } from '../router';
 import {
   applyTheme,
@@ -47,6 +49,7 @@ const THEME_LABEL: Record<ThemeChoice, string> = {
 };
 
 export function Layout({ children }: { children: ComponentChildren }) {
+  const [helpOpen, setHelpOpen] = useState(false);
   const route = currentRoute.value;
   const activeTab: PrimaryRoute =
     route.name === 'incident'
@@ -54,6 +57,48 @@ export function Layout({ children }: { children: ComponentChildren }) {
       : route.name === 'target' || route.name === 'action'
         ? 'workloads'
         : route.name;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key >= '1' && e.key <= '6') {
+        const idx = Number(e.key) - 1;
+        if (NAV_TABS[idx]) {
+          e.preventDefault();
+          navigate(NAV_TABS[idx].id);
+        }
+      } else if (e.key === '/') {
+        e.preventDefault();
+        if (currentRoute.value.name !== 'workloads') {
+          navigate('workloads');
+        }
+        window.setTimeout(() => {
+          const input = document.querySelector<HTMLInputElement>('#view-workloads input[type="search"]');
+          input?.focus();
+        }, 50);
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        void refreshCore(true);
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setHelpOpen((prev) => !prev);
+      } else if (e.key === 'Escape' && helpOpen) {
+        setHelpOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [helpOpen]);
 
   const sev = summaryData.value?.severity || monitorData.value?.severity || 'unknown';
   const activeIncidentCount = (incidentsData.value?.incidents || []).filter((i) => i.state !== 'resolved').length;
@@ -163,6 +208,27 @@ export function Layout({ children }: { children: ComponentChildren }) {
       )}
 
       <main class="main-container">{children}</main>
+
+      <Modal open={helpOpen} title="키보드 단축키" onClose={() => setHelpOpen(false)}>
+        <dl class="kv-list">
+          <div class="kv-item">
+            <dt class="mono">1 ~ 6</dt>
+            <dd>개요 · 워크로드 · 서비스 · 스토리지 · 타임라인 · 설정 이동</dd>
+          </div>
+          <div class="kv-item">
+            <dt class="mono">/</dt>
+            <dd>워크로드 검색 포커스</dd>
+          </div>
+          <div class="kv-item">
+            <dt class="mono">r</dt>
+            <dd>현재 데이터 즉시 새로고침</dd>
+          </div>
+          <div class="kv-item">
+            <dt class="mono">?</dt>
+            <dd>단축키 도움말 열기/닫기</dd>
+          </div>
+        </dl>
+      </Modal>
 
       <nav class="nav-mobile" aria-label="모바일 메뉴">
         {NAV_TABS.map((tab) => {
