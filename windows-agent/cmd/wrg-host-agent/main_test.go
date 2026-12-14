@@ -24,4 +24,23 @@ func TestLoadConfig(t *testing.T) {
 	if got := loadConfig(path); got != defaults {
 		t.Fatal("invalid config applied a partial override")
 	}
+	if err := os.WriteFile(path, []byte(`{"interval_seconds":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(path); got.IntervalSeconds != 5 {
+		t.Fatalf("expected lower clamp 5, got %d", got.IntervalSeconds)
+	}
+	if err := os.WriteFile(path, []byte(`{"interval_seconds":999}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(path); got.IntervalSeconds != 300 {
+		t.Fatalf("expected upper clamp 300, got %d", got.IntervalSeconds)
+	}
+}
+
+func TestDefaultDataDir(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", "/tmp/localapp")
+	if got := defaultDataDir(); got != filepath.Join("/tmp/localapp", "wsl-resource-guard") {
+		t.Fatalf("unexpected defaultDataDir: %q", got)
+	}
 }

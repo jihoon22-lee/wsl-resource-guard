@@ -144,7 +144,7 @@ class SupportBundleAndCorruptionTests(unittest.TestCase):
     def test_support_bundle_redacts_secrets_and_paths(self) -> None:
         bundle = build_support_bundle(
             settings_info={
-                'config_path': '/home/secretuser/.config/config.toml',
+                'config_path': '/home/alice/.config/config.toml',
                 'load_warnings': [],
                 'disk_drives': ['C'],
                 'disk_thresholds': {},
@@ -163,7 +163,7 @@ class SupportBundleAndCorruptionTests(unittest.TestCase):
                     'host': {
                         'schema': 1, 'status': 'ok', 'source': 'windows-agent',
                         'processes': [{'name': 'SecretApp', 'working_set_bytes': 123}],
-                        'vhd_path': '/mnt/c/Users/Alice/ext4.vhdx',
+                        'vhd_path': '/mnt/c/Users/Example/ext4.vhdx',
                     },
                     'disks': [{'id': 'C:', 'mount': '/mnt/c', 'vhd': {'path': '/mnt/c/ext4.vhdx', 'file_bytes': 100}}],
                 },
@@ -175,7 +175,7 @@ class SupportBundleAndCorruptionTests(unittest.TestCase):
         dumped = json.dumps(bundle)
         self.assertTrue(bundle['redacted'])
         self.assertNotIn('SecretApp', dumped)
-        self.assertNotIn('secretuser', dumped)
+        self.assertNotIn('/home/alice', dumped)
         self.assertNotIn('ext4.vhdx', dumped)
         self.assertNotIn('--token=xyz', dumped)
         self.assertNotIn('alice@example.com', dumped)

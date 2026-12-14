@@ -92,13 +92,16 @@ def fixtures() -> dict:
             'incidents': [{
                 'id': 'a' * 32, 'key': 'warning.available_ram', 'state': 'active', 'severity': 'warning',
                 'reason': '가용 RAM 5.5 GiB가 경고 임계값을 밑돌았습니다',
-                'opened_at': now - 600, 'updated_at': now, 'revision': 1,
+                'opened_at': now - 600, 'observed_at': now, 'revision': 1,
                 'targets': [{'id': f'{SESSION_PID:032x}', 'name': 'claude', 'root_pid': SESSION_PID, 'rss_kib': 1048576}],
-                'delivery': {'gmail:1': {'channel': 'gmail', 'label': 'Gmail', 'status': 'accepted', 'detail': '접수됨'}},
+                'delivery': {
+                    'revision': 1, 'state': 'active', 'alerted_at': now - 590,
+                    'destinations': {'gmail:1': {'channel': 'gmail', 'label': 'Gmail', 'status': 'accepted', 'detail': '접수됨'}},
+                },
             }],
             'reasons_7d': [
-                {'label': '가용 RAM 경고', 'count': 3, 'total_seconds': 3600},
-                {'label': '디스크 여유', 'count': 1, 'total_seconds': 1800},
+                {'label': '가용 RAM 경고', 'episodes': 3, 'total_seconds': 3600},
+                {'label': '디스크 여유', 'episodes': 1, 'total_seconds': 1800},
             ],
         },
         '/api/monitor': {

@@ -71,3 +71,25 @@ func TestSendEventSkipsNoneAndNonHTTPS(t *testing.T) {
 		WebhookURL:        "http://127.0.0.1:1/never",
 	}, watchdog.Event{Kind: watchdog.EventStale, Title: "T", Message: "M", Distro: "Ubuntu"})
 }
+
+func TestSendEventOverHTTPSDispatchesDiscordAndWebhook(t *testing.T) {
+	var hits int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	origClient := http.DefaultClient
+	http.DefaultClient = srv.Client()
+	defer func() { http.DefaultClient = origClient }()
+
+	SendEvent(context.Background(), watchdog.Config{
+		ToastEnabled:      false,
+		DiscordWebhookURL: srv.URL + "/discord",
+		WebhookURL:        srv.URL + "/hook",
+	}, watchdog.Event{Kind: watchdog.EventStale, Title: "WSL Down", Message: "No heartbeat", Distro: "Ubuntu"})
+	if hits != 2 {
+		t.Fatalf("expected 2 HTTPS webhook hits, got %d", hits)
+	}
+}

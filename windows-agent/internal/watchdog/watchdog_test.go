@@ -84,3 +84,21 @@ func TestReadHeartbeat(t *testing.T) {
 		t.Fatalf("unexpected heartbeat: %+v", hb)
 	}
 }
+
+func TestWatchdogFutureTimestampAndUpdateConfig(t *testing.T) {
+	wd := New(Config{Enabled: true, TimeoutSeconds: 60, ResumeGraceSeconds: 30})
+	t0 := time.Unix(1700000000, 0)
+	ev := wd.Evaluate(t0, 10*time.Second, &Heartbeat{Timestamp: float64(t0.Unix() - 5), Distro: "Ubuntu"})
+	if ev.Kind != EventNone {
+		t.Fatalf("expected no event, got %v", ev.Kind)
+	}
+	ev = wd.Evaluate(t0.Add(30*time.Second), 40*time.Second, &Heartbeat{Timestamp: float64(t0.Unix() + 300), Distro: "Ubuntu"})
+	if ev.Kind != EventStale {
+		t.Fatalf("expected stale event for far-future timestamp, got %v", ev.Kind)
+	}
+	wd.UpdateConfig(Config{Enabled: false, TimeoutSeconds: 5, ResumeGraceSeconds: 1})
+	ev = wd.Evaluate(t0.Add(60*time.Second), 70*time.Second, nil)
+	if ev.Kind != EventNone {
+		t.Fatalf("expected no event when disabled, got %v", ev.Kind)
+	}
+}

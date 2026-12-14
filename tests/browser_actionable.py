@@ -23,11 +23,14 @@ def run(browser_name: str) -> None:
         'incidents': [{
             'id': inc_id, 'key': 'warning.session.1234567', 'state': 'active', 'severity': 'warning',
             'reason': '세션 RSS 6.5 GiB가 경고 임계값을 초과했습니다',
-            'opened_at': now - 300, 'updated_at': now, 'revision': 1,
+            'opened_at': now - 300, 'observed_at': now, 'revision': 1,
             'targets': [{'id': f'{SESSION_PID:032x}', 'name': 'claude', 'root_pid': SESSION_PID, 'rss_kib': 6 * 1024 * 1024}],
-            'delivery': {'gmail:1': {'channel': 'gmail', 'label': 'Gmail', 'status': 'accepted', 'detail': '접수됨'}},
+            'delivery': {
+                'revision': 1, 'state': 'active', 'alerted_at': now - 290,
+                'destinations': {'gmail:1': {'channel': 'gmail', 'label': 'Gmail', 'status': 'accepted', 'detail': '접수됨'}},
+            },
         }],
-        'reasons_7d': [{'label': '세션 RSS', 'count': 1, 'total_seconds': 300}],
+        'reasons_7d': [{'label': '세션 RSS', 'episodes': 1, 'total_seconds': 300}],
     }
 
     with sync_playwright() as p:
@@ -37,9 +40,11 @@ def run(browser_name: str) -> None:
         page.on('pageerror', lambda e: errors.append(str(e)))
         page.route(ORIGIN + '/**', lambda r: serve(r, posts, gets, overrides))
 
-        # Incident deep link -> 4h defer + target link
+        # Incident deep link -> real delivery destination + 4h defer + target link
         page.goto(ORIGIN + f'/#incident?id={inc_id}')
         expect(page.locator('#incident-detail')).to_contain_text('세션 RSS 6.5 GiB')
+        expect(page.locator('#incident-detail')).to_contain_text('Gmail')
+        expect(page.locator('#incident-detail')).to_contain_text('accepted')
         page.get_by_role('button', name='4시간 유예').click()
         assert posts[-1] == (f'/api/incidents/{inc_id}/decision', {'choice': 'defer', 'minutes': 240}), posts
 
