@@ -22,7 +22,9 @@ from .safe_read import iter_text_lines
 
 # range key -> (lookback seconds, bucket seconds). A 0 bucket means raw samples.
 HISTORY_RANGES = {
+    '1h': (3600, 0),
     '3h': (3 * 3600, 0),
+    '12h': (12 * 3600, 120),
     '24h': (24 * 3600, 300),
     '7d': (7 * 86400, 1800),
     '14d': (14 * 86400, 3600),

@@ -11,6 +11,7 @@ import inspect
 import json
 import mimetypes
 from pathlib import Path
+import re
 import secrets
 import time
 from urllib.parse import urlsplit
@@ -114,6 +115,16 @@ def _render_access_html(message: str, origin: str) -> str:
         .replace('{{ message }}', html.escape(str(message)))
         .replace('{{ origin }}', html.escape(str(origin), quote=True))
     )
+
+
+_HASHED_ASSET_RE = re.compile(r'^[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{6,}\.(?:js|css)$')
+
+
+def _is_hashed_dist_asset(target: Path) -> bool:
+    try:
+        return target.resolve().is_relative_to(DIST_DIR.resolve()) and _HASHED_ASSET_RE.fullmatch(target.name) is not None
+    except OSError:
+        return False
 
 
 def _resolve_asset(rel_path: str) -> Path | None:
@@ -242,7 +253,8 @@ def create_app(
         media_type, _ = mimetypes.guess_type(str(target))
         if target.suffix == '.webmanifest':
             media_type = 'application/manifest+json'
-        return FileResponse(target, media_type=media_type)
+        headers = {'Cache-Control': 'private, max-age=31536000, immutable'} if _is_hashed_dist_asset(target) else None
+        return FileResponse(target, media_type=media_type, headers=headers)
 
     async def bootstrap(request: Request) -> Response:
         sess = request.state.session
@@ -411,8 +423,10 @@ def create_app(
                 try:
                     data = await call_control({'op': 'summary'})
                     payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
-                except Exception as exc:
+                except (ServiceError, ServiceUnavailable) as exc:
                     payload = json.dumps({'error': str(exc)}, ensure_ascii=False)
+                except Exception:
+                    payload = json.dumps({'error': '상태 스트림을 갱신하지 못했습니다.'}, ensure_ascii=False)
                 if payload != last_summary:
                     last_summary = payload
                     quiet_since = time.monotonic()
@@ -429,8 +443,10 @@ def create_app(
                             quiet_since = now_mono
                             emitted = True
                             yield f'event: metrics\ndata: {mpayload}\n\n'
+                    except (ServiceError, ServiceUnavailable) as exc:
+                        yield f"event: metrics_error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
                     except Exception:
-                        pass
+                        yield f"event: metrics_error\ndata: {json.dumps({'error': '메트릭 스트림을 갱신하지 못했습니다.'}, ensure_ascii=False)}\n\n"
                 if not emitted and now_mono - quiet_since >= 15.0:
                     quiet_since = now_mono
                     yield ': keep-alive\n\n'
@@ -550,8 +566,11 @@ def create_app(
                 initial = await call_control(req)
                 cursor_ts = initial.get('fetched_at') if isinstance(initial, dict) else time.time()
                 yield f"event: init\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
-            except Exception as exc:
+            except (ServiceError, ServiceUnavailable) as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                return
+            except Exception:
+                yield f"event: error\ndata: {json.dumps({'error': '로그 스트림을 시작하지 못했습니다.'}, ensure_ascii=False)}\n\n"
                 return
             last_since = datetime.fromtimestamp(float(cursor_ts or time.time()), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             last_text = ''
@@ -578,8 +597,11 @@ def create_app(
                     elif time.monotonic() - quiet_since >= 15.0:
                         quiet_since = time.monotonic()
                         yield ': keep-alive\n\n'
-                except Exception as exc:
+                except (ServiceError, ServiceUnavailable) as exc:
                     yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                    break
+                except Exception:
+                    yield f"event: error\ndata: {json.dumps({'error': '로그 스트림 조회 중 오류가 발생했습니다.'}, ensure_ascii=False)}\n\n"
                     break
 
         return StreamingResponse(
@@ -717,12 +739,21 @@ def create_app(
                     return
 
                 sess = _load_session(secret_key, request.cookies.get(SESSION_COOKIE_NAME))
+                now_ts = int(time.time())
                 if sess.get('login') != login or not isinstance(sess.get('csrf'), str):
                     sess = {
                         'login': login,
                         'csrf': secrets.token_urlsafe(32),
-                        'exp': int(time.time()) + SESSION_LIFETIME_SECONDS,
+                        'exp': now_ts + SESSION_LIFETIME_SECONDS,
                     }
+                    signed = _sign_session(secret_key, sess)
+                    set_cookie_header = (
+                        f'{SESSION_COOKIE_NAME}={signed}; Max-Age={SESSION_LIFETIME_SECONDS}; '
+                        'Path=/; HttpOnly; Secure; SameSite=Strict'
+                    ).encode('latin-1')
+                elif sess.get('exp', 0) - now_ts < SESSION_LIFETIME_SECONDS // 2:
+                    # Sliding session renewal keeps the same CSRF token so long-lived tabs stay valid.
+                    sess = {**sess, 'exp': now_ts + SESSION_LIFETIME_SECONDS}
                     signed = _sign_session(secret_key, sess)
                     set_cookie_header = (
                         f'{SESSION_COOKIE_NAME}={signed}; Max-Age={SESSION_LIFETIME_SECONDS}; '

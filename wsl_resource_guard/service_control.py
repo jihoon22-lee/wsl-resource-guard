@@ -147,16 +147,15 @@ class Controller:
     def _wake_guard(self) -> None:
         """Send SIGHUP to the verified running Guard process so config changes apply immediately."""
         try:
+            owner = pwd.getpwnam(self.load()['owner'])
             state = self._owner_context().get('state') or {}
             pid = state.get('writer_pid')
             ticks = state.get('writer_start_ticks')
-            if type(pid) is not int or pid <= 1 or type(ticks) is not int:
+            if type(pid) is not int or pid <= 1 or type(ticks) is not int or ticks <= 0:
                 return
-            from .processes import process_start_ticks
-            if process_start_ticks(pid) != ticks:
-                return
-            os.kill(pid, signal.SIGHUP)
-        except (OSError, ControlError, ValueError):
+            from .processes import signal_verified_sighup
+            signal_verified_sighup(pid, ticks, owner.pw_uid)
+        except (OSError, KeyError, ControlError, ValueError):
             pass
 
     def write_shared(self, name: str, value: object) -> None:
@@ -1781,15 +1780,24 @@ class Controller:
         if op == 'target-detail':
             return self.target_detail(request.get('id'))
         if op in ('action-preview', 'action-execute', 'action-escalate', 'action-status'):
-            if op == 'action-escalate' and request.get('confirmed') is not True:
-                raise ControlError('강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
-            result = self.action_operation(op.removeprefix('action-'), request.get('id'), str(request.get('actor', '')))
+            try:
+                if op == 'action-escalate' and request.get('confirmed') is not True:
+                    raise ControlError('강제 종료(SIGKILL)는 2단계 확인이 필요합니다.')
+                result = self.action_operation(op.removeprefix('action-'), request.get('id'), str(request.get('actor', '')))
+            except Exception as exc:
+                if op != 'action-status':
+                    self.audit(request, uid, str(exc))
+                raise
             if op != 'action-status':
                 error = '종료 요청 미실행 또는 일부 처리 실패' if result.get('status') in ('rejected', 'partial', 'unknown', 'expired') else ''
                 self.audit(request, uid, error=error, result=result)
             return result
         if op == 'incident-decision':
-            result = self.incident_decision(request.get('id'), request.get('choice'), request.get('minutes'), request.get('actor', ''))
+            try:
+                result = self.incident_decision(request.get('id'), request.get('choice'), request.get('minutes'), request.get('actor', ''))
+            except Exception as exc:
+                self.audit(request, uid, str(exc))
+                raise
             self.audit(request, uid, result=result)
             return result
         if op == 'list':
@@ -1918,17 +1926,23 @@ class ControlHandler(socketserver.StreamRequestHandler):
         try:
             if uid not in self.server.allowed_uids:
                 raise ControlError('이 사용자는 서비스 관리 권한이 없습니다.')
-            raw = self.rfile.readline(16385)
-            if len(raw) > 16384 or not raw.endswith(b'\n'):
+            raw = self.rfile.readline(32769)
+            if len(raw) > 32768 or not raw.endswith(b'\n'):
                 raise ControlError('요청 크기 제한을 초과했습니다.')
             result = self.server.controller.dispatch(json.loads(raw), uid, self.server.web_uid)
             payload = {'ok': True, 'data': result}
-        except (ControlError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        except ControlError as exc:
             payload = {'ok': False, 'error': str(exc)}
             from .services import ERROR_STATUSES
             code = getattr(exc, 'code', '')
             if code in ERROR_STATUSES:
                 payload['code'] = code
+        except subprocess.TimeoutExpired:
+            print('controller request timed out', file=sys.stderr, flush=True)
+            payload = {'ok': False, 'error': '요청 처리 시간이 초과됐습니다. 서비스 제어 로그를 확인하세요.'}
+        except (ValueError, OSError) as exc:
+            print(f'controller request error={type(exc).__name__}', file=sys.stderr, flush=True)
+            payload = {'ok': False, 'error': '서비스 관리 요청을 처리하지 못했습니다. 관리자 서비스 로그를 확인하세요.'}
         except Exception:
             import traceback
             traceback.print_exc()

@@ -397,6 +397,50 @@ def signal_verified_process(process: ProcessInfo, expected_uid: int, sig: int) -
         os.close(fd)
 
 
+def signal_verified_sighup(pid: int, expected_start_ticks: int, expected_uid: int) -> bool:
+    """Send SIGHUP to a verified owner process (e.g., guard config reload) via pidfd.
+
+    Verifies owner UID and start_ticks after opening pidfd, and drops root
+    credentials when invoked from the root controller.
+    """
+    if pid <= 1 or pid == os.getpid() or expected_uid <= 0 or expected_start_ticks <= 0:
+        return False
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+    except (ProcessLookupError, OSError):
+        return False
+    try:
+        current = _read_process(pid, os.sysconf('SC_CLK_TCK'), 0)
+        if (current is None or current.state in ('Z', 'X')
+                or current.pid != pid or current.uid != expected_uid
+                or current.start_ticks != expected_start_ticks):
+            return False
+        if os.geteuid() == 0:
+            account = pwd.getpwuid(expected_uid)
+            code = (
+                'import signal,sys\n'
+                'try: signal.pidfd_send_signal(int(sys.argv[1]), signal.SIGHUP)\n'
+                'except ProcessLookupError: sys.exit(3)\n'
+                'except PermissionError: sys.exit(4)\n'
+            )
+            result = subprocess.run(
+                ['/usr/bin/python3', '-I', '-c', code, str(fd)],
+                user=expected_uid, group=account.pw_gid, extra_groups=(),
+                pass_fds=(fd,), cwd='/', env={'LANG': 'C.UTF-8'},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False,
+            )
+            return result.returncode == 0
+        signal.pidfd_send_signal(fd, signal.SIGHUP)
+        return True
+    except (ProcessLookupError, OSError, KeyError, subprocess.SubprocessError):
+        return False
+    finally:
+        os.close(fd)
+
+
 def is_stale_session(session: "SessionUsage", stale_session_hours: float) -> bool:
     """The single long-idle rule shared by the dashboard, CLI, and monitor API.
 

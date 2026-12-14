@@ -56,7 +56,7 @@ export function Layout({ children }: { children: ComponentChildren }) {
         : route.name;
 
   const sev = summaryData.value?.severity || monitorData.value?.severity || 'unknown';
-  const activeIncidentCount = (incidentsData.value?.incidents || []).filter((i) => i.state === 'active').length;
+  const activeIncidentCount = (incidentsData.value?.incidents || []).filter((i) => i.state !== 'resolved').length;
   const serviceProblems =
     summaryData.value?.service_problems ??
     (servicesData.value?.services || []).filter(
@@ -65,10 +65,11 @@ export function Layout({ children }: { children: ComponentChildren }) {
         (s.state === 'failed' ||
           s.state === 'degraded' ||
           s.state === 'missing' ||
+          s.state === 'unknown' ||
           Boolean(s.error) ||
           Boolean(s.drift) ||
           (s.autostart && s.state !== 'active') ||
-          (s.state === 'active' && s.health && s.health.ok === false))
+          (s.state === 'active' && s.health && s.health.ok !== true))
     ).length;
 
   const nextTheme = () => {

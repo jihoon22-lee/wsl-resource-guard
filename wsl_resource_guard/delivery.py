@@ -269,7 +269,7 @@ class Delivery:
         origin = read_json(self.shared / 'dashboard.json', {}).get('origin', '')
         text = ('WSL 정기 상태\n관측 시각: ' + datetime.fromtimestamp(observed).astimezone().isoformat(timespec='seconds')
                 + '\n상태: ' + str(state.get('severity', 'unknown')) + '\n' + '\n'.join(state.get('reasons', []))
-                + '\nTailscale 연결 후 경보별 원인과 영향을 확인하세요.\n' + str(origin) + '/#alerts')
+                + '\nTailscale 연결 후 경보별 원인과 영향을 확인하세요.\n' + str(origin) + '/#timeline?tab=incidents')
         try:
             results = Notifier(self.settings, self.shared).send('WSL 정기 상태', text, 'report', channels={'gmail'})
         except Exception as exc:

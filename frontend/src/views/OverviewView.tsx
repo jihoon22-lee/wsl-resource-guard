@@ -65,17 +65,18 @@ export function OverviewView() {
     : null;
   const urgentDisks = winDisks.filter((d) => d.insight?.hours_to_critical != null && d.insight.hours_to_critical <= 72);
 
-  const activeIncidents = incidents.filter((i) => i.state === 'active');
+  const activeIncidents = incidents.filter((i) => i.state !== 'resolved');
   const appServices = svcs.filter((s) => s.category === 'app');
   const problemServices = appServices.filter(
     (s) =>
       s.state === 'failed' ||
       s.state === 'degraded' ||
       s.state === 'missing' ||
+      s.state === 'unknown' ||
       Boolean(s.error) ||
       Boolean(s.drift) ||
       (s.autostart && s.state !== 'active') ||
-      (s.state === 'active' && s.health && s.health.ok === false)
+      (s.state === 'active' && s.health && s.health.ok !== true)
   );
   const runningApps = appServices.filter((s) => s.state === 'active').length;
 
