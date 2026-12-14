@@ -1,5 +1,38 @@
 # 변경 기록
 
+## 0.4.2 — 2026-12-15
+
+- **프론트엔드·백엔드 계약 버그 및 UX 수정**:
+  - `HISTORY_RANGES`에 `1h`·`12h` 구간을 추가해 타임라인 모든 범위 버튼이 정상 동작하도록 수정했습니다.
+  - 타임라인 7일 원인 집계(`reasons_7d`)가 `episodes` 필드를 읽도록 수정해 `NaN건` 표시를 없앴고, 진행 중 사건(`state !== 'resolved'`)과 해소 사건을 정확히 분리했습니다.
+  - 사건 상세(`#incident`)의 채널별 전송 현황이 `incident.delivery.destinations`를 정확히 읽도록 수정하고, `resolving`·`unknown`·`recovery_unconfirmed` 상태 배지와 조치 상세(`#action`) 1.5초 자동 폴링을 복구했습니다.
+  - 웹 푸시·Service Worker 알림 링크를 `#timeline?tab=incidents`로 갱신하고, `POST` 요청 403 시 `/api/bootstrap` 1회 자동 CSRF 재발급 및 슬라이딩 세션 갱신(CSRF 토큰 보존)을 추가했습니다.
+  - Vite 해시 정적 자산에 `Cache-Control: private, max-age=31536000, immutable`을 적용했습니다.
+- **보안 경계 강화**:
+  - 설정 즉시 반영 `SIGHUP` 신호 전송 시 `pidfd_open` + 시작 시각 + 소유자 UID 검증(`signal_verified_sighup`)을 적용하고 root에서 소유자 권한 강등 후 신호를 보냅니다.
+  - 컨트롤러 소켓 핸들러와 SSE 스트림에서 내부 예외(`OSError`, `ValueError`, `TimeoutExpired` 등)가 클라이언트로 원문 노출되지 않도록 마스킹하고, 실패한 `action-*`·`incident-decision` 호출도 감사 로그에 기록합니다.
+  - `actions.py` `escalate()` 호출 시 `execution_owner`가 영속화되도록 수정했습니다.
+- **Windows Go 동반 에이전트(`wrg-host-agent.exe`) 기능 완성 및 복원력**:
+  - Win32 레지스트리(`advapi32.dll`)로 `HKCU\...\Lxss` 배포판 경로(`ext4.vhdx` 자동 탐지)와 `OS.Build`, `GlobalMemoryStatusEx` 기반 페이지파일 지표를 수집합니다.
+  - `wsl.exe`·Windows 토스트 PowerShell 호출에도 `CREATE_NO_WINDOW`를 적용해 콘솔 창 팝업을 완전히 제거했습니다.
+  - `agent-config.json` 변경 시 재시작 없이 라이브 리로드하고, 데몬 모드 초기 수집 실패 시 종료 대신 로그 후 재시도하며, 원자적 스냅샷 교체 재시도·미래 타임스탬프 방어·Windows 앞선 시계 오차(최대 30초) 허용을 추가했습니다.
+  - 신선한 Windows Go 에이전트 GPU 지표를 WSL `daemon.sample()`과 `history.db`가 직접 재사용해 중복 `nvidia-smi` 호출을 줄였습니다.
+- **성능·동시성·안정성 개선**:
+  - SQLite `query_history`에 SQL `GROUP BY` 버킷 집계와 `query_attribution` 고속 경로를 도입해 14일(20,160행) 이력 조회를 약 14배(326ms → 23ms) 단축하고, `history.db` 스키마 준비 캐시와 구형 WAL → DELETE 체크포인트 정리를 적용했습니다.
+  - `/proc` 스캔을 `os.scandir` UID 사전 필터로 최적화해 표본당 스캔 시간을 약 75%(61ms → 15ms) 단축했습니다.
+  - 멀티탭 SSE 공유 팬아웃 허브(`_StreamHub`)와 백그라운드 탭(`document.hidden`) SSE 일시 중지, 로그 스트림 중복 제거(`deque` + 1초 오버랩), 컨트롤러 스레드 잠금(`_state_lock`)·느린 조회 전용 워커 분리·`SIGTERM`/`SIGINT` 우아한 종료를 적용했습니다.
+  - 손상된 `delivery.json` 자동 격리(`delivery.damaged-*.json`) 및 설정 변경 시 `DeliveryWorker` 동적 반영을 추가했습니다.
+- **신규 기능 6종**:
+  - **서비스 메모리 누수 경보 파이프라인**: 컨트롤러가 탐지한 지속 메모리 증가를 `service-leaks.json`으로 전달해 Guard가 `warning.service_leak.<id>` 경보 사건을 생성합니다.
+  - **심각도별 알림 채널 라우팅**: `alert_routing_warning`·`alert_routing_critical` 설정으로 Warning/Critical별 발송 채널을 분리합니다.
+  - **Docker 컨테이너 리소스·재시작·헬스체크 진단**: 서비스 카드에서 컨테이너별 메모리·재시작 횟수·최근 실패 헬스체크 로그(최대 3줄, 마스킹)를 표시합니다.
+  - **민감정보 마스킹 진단 번들**: `wrg support-bundle [--output path]`(0600) 및 `GET /api/support-bundle`·설정 화면 **진단** 탭 다운로드를 제공합니다.
+  - **VHDX 정리 가이드 & `.wslconfig` 최적화 진단**: 저장 공간 화면에 일일 증감량·임계 도달 예상일·VHDX 회수 가능량·복사 가능한 정리 명령과 `.wslconfig` 진단을 표시합니다.
+  - **데스크톱 키보드 단축키 & 푸시 1시간 보류 빠른 조치**: `1`–`6` 화면 전환, `/` 검색, `r` 새로고침, `?` 도움말 모달과 PWA 푸시 알림에서 바로 1시간 보류하는 빠른 조치를 지원합니다.
+- **유지보수성·테스트·문서 정비**:
+  - `webapp.create_app`과 `daemon.sample`을 모듈화해 순환 복잡도와 함수 길이를 대폭 낮췄습니다.
+  - Node 기본 테스트 러너 기반 프론트엔드 단위·백엔드 계약 테스트(`frontend/tests/frontend.test.mjs`, 13건)를 CI에 추가하고, Python·Go 단위 테스트와 브라우저 fixture 계약을 보강했습니다.
+
 ## 0.4.1 — 2026-12-03
 
 - Windows 호스트 에이전트가 GPU 상태를 조회할 때 `nvidia-smi.exe`의 콘솔 창이 열려 입력 포커스를 가져가던 문제를 수정했습니다.
