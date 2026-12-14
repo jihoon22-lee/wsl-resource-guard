@@ -14,6 +14,7 @@ type CachedSlow struct {
 	At      time.Time
 	WSLList string
 	Lxss    []snapshot.LxssEntry
+	OSBuild string
 }
 
 func configureGPUCommand(_ *exec.Cmd) {}

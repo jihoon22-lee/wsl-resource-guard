@@ -59,6 +59,16 @@ func New(cfg Config) *State {
 	return &State{cfg: cfg}
 }
 
+func (s *State) UpdateConfig(cfg Config) {
+	if cfg.TimeoutSeconds < 30 {
+		cfg.TimeoutSeconds = 180
+	}
+	if cfg.ResumeGraceSeconds < 10 {
+		cfg.ResumeGraceSeconds = 120
+	}
+	s.cfg = cfg
+}
+
 func ReadHeartbeat(path string) (*Heartbeat, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -100,7 +110,11 @@ func (s *State) Evaluate(now time.Time, monoElapsed time.Duration, hb *Heartbeat
 	}
 
 	timeout := time.Duration(s.cfg.TimeoutSeconds) * time.Second
-	fresh := hb != nil && now.Sub(time.Unix(int64(hb.Timestamp), 0)) <= timeout
+	fresh := false
+	if hb != nil {
+		age := now.Sub(time.Unix(int64(hb.Timestamp), 0))
+		fresh = age >= -60*time.Second && age <= timeout
+	}
 
 	if fresh {
 		s.seenHealthy = true

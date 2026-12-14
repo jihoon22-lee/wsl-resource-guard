@@ -71,6 +71,38 @@ class HostBridgeAgentTests(unittest.TestCase):
             self.assertEqual(data['severity'], 'normal')
             self.assertEqual(data['timestamp'], 1700000123.5)
 
+    def test_clock_skew_ahead_up_to_30s_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 1700000100.0
+            # Windows clock 12s ahead of WSL clock must still use agent snapshot
+            (Path(tmp) / 'host-snapshot.json').write_text(json.dumps(self._agent_payload(now + 12)))
+            with (patch.dict(os.environ, {'WRG_WINDOWS_AGENT_DIR': tmp}),
+                  patch.object(hostbridge, 'windows_mounts', return_value={'C': '/mnt/c'}),
+                  patch.object(hostbridge, 'current_distro_name', return_value='Ubuntu'),
+                  patch.object(hostbridge, '_collect', side_effect=AssertionError('PowerShell must not run'))):
+                snap = hostbridge.read_host_snapshot(now=now)
+            self.assertEqual(snap['status'], 'ok')
+            self.assertEqual(snap['source'], 'windows-agent')
+
+    def test_storage_extracts_windows_agent_gpu_summary(self) -> None:
+        from wsl_resource_guard.storage import _extract_host_gpu
+        host_mem, gpu_sum = _extract_host_gpu({
+            'gpu': {'status': 'missing', 'devices': []},
+            'host': {
+                'status': 'ok',
+                'observed_at': 1700000100.0,
+                'memory': {'available_bytes': 8 * 2**30, 'total_bytes': 32 * 2**30},
+                'gpu': {
+                    'status': 'ok',
+                    'devices': [{'name': 'RTX 4070', 'util_percent': 35.0, 'memory_used_mib': 1024.0, 'memory_total_mib': 12288.0}],
+                },
+            },
+        })
+        self.assertEqual(host_mem['available_bytes'], 8 * 2**30)
+        self.assertEqual(gpu_sum['utilization_percent'], 35.0)
+        self.assertEqual(gpu_sum['used_bytes'], 1024 * 2**20)
+        self.assertEqual(gpu_sum['total_bytes'], 12288 * 2**20)
+
 
 if __name__ == '__main__':
     unittest.main()

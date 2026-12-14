@@ -316,7 +316,7 @@ def windows_agent_dir() -> Path | None:
         return None
 
 
-def read_agent_snapshot(now: float, max_age: float = 120.0) -> dict | None:
+def read_agent_snapshot(now: float, max_age: float = 120.0, *, distro: str = '') -> dict | None:
     """Read a fresh snapshot written by wrg-host-agent.exe; None if absent or stale."""
     agent_dir = windows_agent_dir()
     if agent_dir is None:
@@ -332,7 +332,8 @@ def read_agent_snapshot(now: float, max_age: float = 120.0) -> dict | None:
     if not isinstance(raw, dict) or raw.get('schema') != HOST_SCHEMA:
         return None
     observed = raw.get('observed_at')
-    if type(observed) not in (int, float) or not (0 <= now - float(observed) <= max_age):
+    # Allow up to 30s forward clock skew between Windows host and WSL2 VM.
+    if type(observed) not in (int, float) or not (-30.0 <= now - float(observed) <= max_age):
         return None
     try:
         data = normalize(raw)
@@ -341,7 +342,7 @@ def read_agent_snapshot(now: float, max_age: float = 120.0) -> dict | None:
     mounts = windows_mounts()
     for volume in data['volumes']:
         volume['mounted'] = volume['id'][0] in mounts
-    data['distro'] = current_distro_name()
+    data['distro'] = distro or current_distro_name()
     data['vhd_path'] = _existing_vhd_path(data, mounts)
     if isinstance(raw.get('gpu'), dict):
         data['gpu'] = raw['gpu']
@@ -350,8 +351,7 @@ def read_agent_snapshot(now: float, max_age: float = 120.0) -> dict | None:
     return data
 
 
-def write_wsl_heartbeat(timestamp: float, severity: str, interval_seconds: int, distro: str = '') -> bool:
-    """Write wsl-heartbeat.json to the Windows companion agent directory (best-effort)."""
+def _write_heartbeat_unbounded(timestamp: float, severity: str, interval_seconds: int, distro: str = '') -> bool:
     agent_dir = windows_agent_dir()
     if agent_dir is None:
         return False
@@ -369,6 +369,18 @@ def write_wsl_heartbeat(timestamp: float, severity: str, interval_seconds: int, 
         return False
 
 
+def write_wsl_heartbeat(timestamp: float, severity: str, interval_seconds: int, distro: str = '') -> bool:
+    """Write wsl-heartbeat.json to the Windows companion agent directory inside a bounded probe."""
+    try:
+        return bool(bounded_probe(
+            'wsl-heartbeat',
+            lambda: _write_heartbeat_unbounded(timestamp, severity, interval_seconds, distro),
+            timeout=3.0,
+        ))
+    except (ProbeBusy, ProbeTimeout, OSError):
+        return False
+
+
 def read_host_snapshot(previous: dict | None = None, interval: float = 60, force: bool = False,
                        now: float | None = None) -> dict:
     """The host as Windows reports it.
@@ -378,11 +390,12 @@ def read_host_snapshot(previous: dict | None = None, interval: float = 60, force
     """
     now = time.time() if now is None else now
     previous = previous if isinstance(previous, dict) and previous.get('schema') == HOST_SCHEMA else {}
+    known_distro = str(previous.get('distro') or '')
     # Fast path: native Windows Go agent (never blocked by PowerShell retry backoff).
     try:
         agent_data = bounded_probe(
             'host-agent',
-            lambda: read_agent_snapshot(now, max_age=max(90.0, interval * 2)),
+            lambda: read_agent_snapshot(now, max_age=max(90.0, interval * 2), distro=known_distro),
             timeout=4.0,
         )
     except (ProbeBusy, ProbeTimeout, OSError, ValueError):

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os/exec"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/snapshot"
 	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/watchdog"
 )
 
@@ -21,21 +23,27 @@ func SendEvent(ctx context.Context, cfg watchdog.Config, ev watchdog.Event) {
 		return
 	}
 	if cfg.ToastEnabled && runtime.GOOS == "windows" {
-		_ = sendWindowsToast(ctx, ev.Title, ev.Message)
+		if err := sendWindowsToast(ctx, ev.Title, ev.Message); err != nil {
+			log.Printf("watchdog toast notify failed: %v", err)
+		}
 	}
 	if strings.HasPrefix(cfg.DiscordWebhookURL, "https://") {
-		_ = postJSON(ctx, cfg.DiscordWebhookURL, map[string]any{
+		if err := postJSON(ctx, cfg.DiscordWebhookURL, map[string]any{
 			"content": fmt.Sprintf("**%s**\n%s", ev.Title, ev.Message),
-		})
+		}); err != nil {
+			log.Printf("watchdog discord notify failed: %v", err)
+		}
 	}
 	if strings.HasPrefix(cfg.WebhookURL, "https://") {
-		_ = postJSON(ctx, cfg.WebhookURL, map[string]any{
+		if err := postJSON(ctx, cfg.WebhookURL, map[string]any{
 			"event":   string(ev.Kind),
 			"title":   ev.Title,
 			"message": ev.Message,
 			"distro":  ev.Distro,
 			"time":    time.Now().UTC().Format(time.RFC3339),
-		})
+		}); err != nil {
+			log.Printf("watchdog webhook notify failed: %v", err)
+		}
 	}
 }
 
@@ -51,7 +59,7 @@ func postJSON(ctx context.Context, url string, payload map[string]any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "wrg-host-agent/0.4.1")
+	req.Header.Set("User-Agent", "wrg-host-agent/"+snapshot.AgentVersion)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -101,5 +109,6 @@ $notifier.Show($toast)
 		"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
 		"-EncodedCommand", encodeUTF16LEBase64(script),
 	)
+	configureToastCommand(cmd)
 	return cmd.Run()
 }

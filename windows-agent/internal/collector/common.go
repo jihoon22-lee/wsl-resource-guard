@@ -14,7 +14,7 @@ import (
 	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/snapshot"
 )
 
-const AgentVersion = "0.4.1"
+const AgentVersion = snapshot.AgentVersion
 
 // CollectGPU queries nvidia-smi if available on the host; returns nil when no NVIDIA GPU is present.
 func CollectGPU(ctx context.Context) *snapshot.GPUSnapshot {

@@ -740,7 +740,39 @@ def sample(settings: Settings, persist: bool = True,
         previous.disks if previous else None, interval=settings.disk_refresh_seconds,
     )
     metrics.host = read_host_snapshot(previous_host, interval=settings.host_memory_refresh_seconds)
-    metrics.gpu = read_gpu(previous.gpu if previous else None, interval=settings.host_memory_refresh_seconds)
+    agent_gpu = (
+        metrics.host.get("gpu")
+        if isinstance(metrics.host, dict)
+        and metrics.host.get("status") == "ok"
+        and isinstance(metrics.host.get("gpu"), dict)
+        and metrics.host["gpu"].get("status") == "ok"
+        and isinstance(metrics.host["gpu"].get("devices"), list)
+        else None
+    )
+    if agent_gpu is not None:
+        observed_gpu = metrics.host.get("observed_at") or metrics.timestamp
+        norm_devices = []
+        for dev in agent_gpu["devices"][:16]:
+            if not isinstance(dev, dict):
+                continue
+            used_mib = dev.get("memory_used_mib")
+            total_mib = dev.get("memory_total_mib")
+            norm_devices.append({
+                "name": str(dev.get("name") or "")[:80],
+                "memory_used_bytes": int(used_mib * 2**20) if isinstance(used_mib, (int, float)) else dev.get("memory_used_bytes"),
+                "memory_total_bytes": int(total_mib * 2**20) if isinstance(total_mib, (int, float)) else dev.get("memory_total_bytes"),
+                "utilization_percent": dev.get("util_percent", dev.get("utilization_percent")),
+                **({"temperature_c": dev["temperature_c"]} if isinstance(dev.get("temperature_c"), (int, float)) else {}),
+            })
+        metrics.gpu = {
+            "status": "ok",
+            "attempted_at": metrics.timestamp,
+            "observed_at": float(observed_gpu),
+            "devices": norm_devices,
+            "source": "windows-agent",
+        }
+    else:
+        metrics.gpu = read_gpu(previous.gpu if previous else None, interval=settings.host_memory_refresh_seconds)
     # The history chart keeps reading these three fields.
     vmmem = metrics.host.get("vmmem") if isinstance(metrics.host.get("vmmem"), dict) else None
     observed, attempted = metrics.host.get("observed_at"), metrics.host.get("attempted_at")
@@ -929,8 +961,8 @@ def sample(settings: Settings, persist: bool = True,
             from .hostbridge import write_wsl_heartbeat
             distro_name = metrics.host.get("distro", "") if isinstance(metrics.host, dict) else ""
             write_wsl_heartbeat(now, evaluation.severity, settings.interval_seconds, distro=str(distro_name or ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"heartbeat write error={type(exc).__name__}", flush=True)
         if incident_mode:
             from .incidents import DamagedStore, atomic_write, read_store, reconcile, set_damage_aside
             incident_path = settings.state_path / 'incidents.json'

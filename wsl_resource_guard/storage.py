@@ -102,16 +102,39 @@ def _extract_host_gpu(metrics: dict) -> tuple[dict, dict]:
                 'observed_at': _finite_float(raw_host.get('observed_at')),
             }
     gpu = metrics.get('gpu_summary') if isinstance(metrics.get('gpu_summary'), dict) else None
-    if gpu is None and isinstance(metrics.get('gpu'), dict):
-        raw_gpu = metrics['gpu']
-        devices = raw_gpu.get('devices') if isinstance(raw_gpu.get('devices'), list) else []
-        if raw_gpu.get('status') == 'ok' and devices and _finite_float(raw_gpu.get('observed_at')) is not None:
-            used_vals = [_finite_int(d.get('memory_used_bytes')) for d in devices if isinstance(d, dict)]
-            tot_vals = [_finite_int(d.get('memory_total_bytes')) for d in devices if isinstance(d, dict)]
-            util_vals = [_finite_float(d.get('utilization_percent')) for d in devices if isinstance(d, dict)]
-            used_clean = [v for v in used_vals if v is not None]
-            tot_clean = [v for v in tot_vals if v is not None]
-            util_clean = [v for v in util_vals if v is not None]
+    if gpu is None:
+        raw_gpu = metrics.get('gpu') if isinstance(metrics.get('gpu'), dict) else None
+        raw_host = metrics.get('host') if isinstance(metrics.get('host'), dict) else {}
+        if (not raw_gpu or raw_gpu.get('status') != 'ok') and isinstance(raw_host.get('gpu'), dict):
+            raw_gpu = dict(raw_host['gpu'])
+            raw_gpu.setdefault('observed_at', raw_host.get('observed_at'))
+        devices = raw_gpu.get('devices') if isinstance(raw_gpu, dict) and isinstance(raw_gpu.get('devices'), list) else []
+        if isinstance(raw_gpu, dict) and raw_gpu.get('status') == 'ok' and devices and _finite_float(raw_gpu.get('observed_at')) is not None:
+            used_clean: list[int] = []
+            tot_clean: list[int] = []
+            util_clean: list[float] = []
+            for d in devices:
+                if not isinstance(d, dict):
+                    continue
+                used_b = _finite_int(d.get('memory_used_bytes'))
+                if used_b is None:
+                    used_m = _finite_float(d.get('memory_used_mib'))
+                    if used_m is not None:
+                        used_b = int(used_m * 2**20)
+                if used_b is not None:
+                    used_clean.append(used_b)
+                tot_b = _finite_int(d.get('memory_total_bytes'))
+                if tot_b is None:
+                    tot_m = _finite_float(d.get('memory_total_mib'))
+                    if tot_m is not None:
+                        tot_b = int(tot_m * 2**20)
+                if tot_b is not None:
+                    tot_clean.append(tot_b)
+                util = _finite_float(d.get('utilization_percent'))
+                if util is None:
+                    util = _finite_float(d.get('util_percent'))
+                if util is not None:
+                    util_clean.append(util)
             gpu = {
                 'used_bytes': sum(used_clean) if used_clean else None,
                 'total_bytes': sum(tot_clean) if tot_clean else None,
