@@ -55,6 +55,9 @@ wsl_vhd_path = ""
 windows_toast_enabled = true
 gmail_enabled = true
 discord_enabled = true
+# Optional severity-based channel routing (empty = all enabled channels).
+# alert_routing_warning = "toast,push"
+# alert_routing_critical = "toast,gmail,discord,webhook,push"
 toast_app_id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
 
 state_dir = "~/.local/state/wsl-resource-guard"

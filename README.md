@@ -5,13 +5,13 @@ WSL2의 메모리·swap·PSI·디스크와 LLM/MCP 프로세스를 감시하고,
 
 ## 주요 기능
 
-- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 SQLite WAL 이력(`history.db`), 드라이브별 디스크 경보 기준
-- Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`, 미설치 시 PowerShell 자동 폴백)를 통한 호스트 물리 메모리·커밋·vmmem·GPU 관측 및 WSL 하트비트 감시(N6)
+- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 SQLite 이력(`history.db`), 드라이브별 디스크 경보 기준 및 VHDX/`.wslconfig` 진단
+- Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`, 미설치 시 PowerShell 자동 폴백)를 통한 호스트 물리 메모리·커밋·페이지파일·vmmem·GPU·`Lxss` VHDX 경로 관측 및 WSL 하트비트 감시(N6)
 - Codex, Claude, OpenCode, Gemini, Aider, Devin, Antigravity 세션·MCP 프로세스 분류, 하위 프로세스 트리 조사 및 2단계 확인 종료(`SIGTERM` → 선택적 `SIGKILL`)
-- 기존 systemd·Docker Compose 서비스 등록, 이름·URL 편집, 실행 상태·자동 실행 독립 제어, 컨테이너별 실시간 SSE 로그 스트리밍
-- 소유자만 접근하는 Tailscale 순수 ASGI(Starlette + uvicorn) 웹 대시보드 — Preact + TypeScript + Vite 6도메인 UI, 멀티탭 실시간 SSE, 동기화 시계열 차트, 라이트/다크/웜 테마
-- 임계값·야간 억제·주간 리포트·드라이브별 기준 일괄 편집 및 `SIGHUP` 즉시 반영, 푸시 기기 개별 테스트·삭제
-- Incidents 단일 경보 모델(N10 히스테리시스·N11 호스트 관측 불가 경보), Windows 알림·Gmail·Discord·범용 webhook·Web Push 및 주간 보고서
+- 기존 systemd·Docker Compose 서비스 등록, 이름·URL 편집, 실행 상태·자동 실행 독립 제어, 컨테이너별 메모리·재시작·헬스체크 로그 및 실시간 SSE 로그 스트리밍
+- 소유자만 접근하는 Tailscale 순수 ASGI(Starlette + uvicorn) 웹 대시보드 — Preact + TypeScript + Vite 6도메인 UI, 멀티탭 공유 SSE, 키보드 단축키(`1`–`6`, `/`, `r`, `?`), 동기화 시계열 차트, 라이트/다크/웜 테마
+- 임계값·야간 억제·심각도별 알림 채널 라우팅(`alert_routing_warning`/`critical`)·주간 리포트·드라이브별 기준 일괄 편집 및 `SIGHUP` 즉시 반영, 푸시 기기 개별 테스트·삭제·1시간 보류 빠른 조치
+- Incidents 단일 경보 모델(N10 히스테리시스·N11 호스트 관측 불가·서비스 메모리 누수 경보), Windows 알림·Gmail·Discord·범용 webhook·Web Push, 주간 보고서 및 민감정보 마스킹 진단 번들(`wrg support-bundle` / `/api/support-bundle`)
 
 ## 시작하기
 

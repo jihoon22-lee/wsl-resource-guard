@@ -81,6 +81,8 @@ heartbeat는 설정한 발송 분을 놓쳐도 알림 worker가 가장 최근 �
 | `critical_psi_sustain_seconds` | `30` | 5–600 | Critical PSI 지속 시간 (초) |
 | `warning_swap_out_sustain_seconds` | `30` | 5–600 | swap-out 경보 지속 시간 (초) |
 | `alert_quiet_hours` | `""` | HH[:MM]-HH[:MM] 또는 빈 값 | Warning 재알림 억제 시간대 HH[:MM]-HH[:MM] (빈 값=해제) |
+| `alert_routing_warning` | `""` | `toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Warning 경보 발송 채널 제한 (빈 값=활성 채널 전체) |
+| `alert_routing_critical` | `""` | `toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Critical 경보 발송 채널 제한 (빈 값=활성 채널 전체) |
 | `email_heartbeat_enabled` | `false` | true / false | 정기 이메일 heartbeat 사용 |
 | `email_heartbeat_minute` | `0` | 0–59 | heartbeat 발송 분 |
 | `windows_toast_enabled` | `true` | true / false | Windows 토스트 알림 사용 |

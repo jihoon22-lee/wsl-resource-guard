@@ -81,7 +81,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 ### `delivery.json` — 사건별 전달 기록
 
-`version`은 1입니다. 알림 worker만 씁니다.
+`version`은 1입니다. 알림 worker만 씁니다. 손상된 JSON은 같은 디렉터리의 `delivery.damaged-*.json`(최근 5개)으로 격리하고 빈 상태로 복구합니다.
 
 | 필드 | 내용 |
 |---|---|
@@ -101,7 +101,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 파일 | 내용 |
 |---|---|
-| `history.db` | SQLite WAL 시계열 저장소 (`resource_samples`·`session_samples`·`disk_samples`, Windows 호스트/GPU 수치 요약 포함, 프로세스 이름·VHD 경로 제외). 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`을 1회 자동 임포트하고 원본은 백업으로 보존합니다 |
+| `history.db` | SQLite DELETE 모드 시계열 저장소 (`resource_samples`·`session_samples`·`disk_samples`, SQL 버킷 집계 지원, Windows 호스트/GPU 수치 요약 포함, 프로세스 이름·VHD 경로 제외). 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`을 1회 자동 임포트하고 원본은 백업으로 보존합니다 |
 | `history-YYYY-MM-DD.jsonl` | 구형 이력 파일(읽기 호환·백업 보존) |
 | `disk-history-YYYY-MM-DD.jsonl` | 구형 디스크 이력 파일(읽기 호환·백업 보존) |
 | `rollup-YYYY-MM-DD.jsonl` | 지난 날짜의 이력 집계. 첫 줄은 `version`, `bucket_seconds`(300), `source`(원본 이력 파일의 크기와 수정 시각), 둘째 줄은 `buckets`(그래프용 5분 집계), `attribution`(프로젝트별 메모리), `sessions`(세션별 최고치). 원본에서 다시 만들 수 있는 파생 자료이며, `source`가 원본과 다르거나 행의 형식이 맞지 않으면 읽는 쪽이 무시하고 원본을 읽습니다 |
@@ -122,11 +122,12 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 | `incident-decisions.json` | 사건 `id`별 대응: `choice`(`acknowledge`·`defer`·`resume`), `at`, `until`, `severity`, `revision`, `actor` |
 | `push-vapid.json`, `push-subscriptions.json` | 웹 푸시 키와 구독 |
 | `dashboard.json` | 알림 링크에 쓰는 대시보드 `origin` |
+| `service-leaks.json` | 컨트롤러가 탐지한 등록 서비스 메모리 지속 증가 목록(Guard가 읽어 누수 경보 사건 생성) |
 | `launch/` | 시작 절차가 연결된 Compose 프로젝트의 자동 실행 플래그 |
 
 ## 컨트롤러 소켓
 
-`/run/wrg-services/control.sock`입니다. 요청은 JSON 한 줄(16 KiB 이하)이고 응답도 JSON 한 줄입니다. 접속자의 UID가 root·등록 소유자·웹 계정일 때만 처리합니다.
+`/run/wrg-services/control.sock`입니다. 요청은 JSON 한 줄(32 KiB 이하)이고 응답도 JSON 한 줄입니다. 접속자의 UID가 root·등록 소유자·웹 계정일 때만 처리합니다.
 
 ```text
 요청  {"op": "<연산>", ...}
@@ -139,7 +140,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 종류 | 연산 |
 |---|---|
-| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `push-devices`, `action-status` |
+| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `push-devices`, `action-status`, `support-bundle` |
 | 변경 | `register`, `service-update`, `action`, `restore`, `snooze`, `incident-decision`, `config-change`, `config-batch`, `push-subscribe`, `push-unsubscribe`, `push-delete`, `push-test`, `push-test-device`, `action-preview`, `action-execute`, `action-escalate`, `kill`, `kill-stale` |
 
 변경 연산은 감사 기록(`/var/lib/wrg-services/controller.db`, 구형 `/var/lib/wrg-services/audit.jsonl` 자동 임포트·백업 보존)에 식별자와 결과만 남깁니다. `push-key`는 조회지만 첫 호출 때 푸시 키를 만듭니다. 웹 계정의 요청 중 `kill`·`kill-stale`·`restore`와, Tailscale 서비스를 끄거나 다시 시작하는 `action`은 거부합니다.

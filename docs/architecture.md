@@ -25,7 +25,7 @@ flowchart LR
 사용자 경로는 root 프로세스에서 직접 열지 않고 고정 연산을 가진 상주 소유자 작업 프로세스(`ResidentOwnerWorker`)가 읽습니다.
 작업 프로세스는 보조 그룹 없이 소유자 UID·기본 GID로 실행되며 파일·출력 크기와 실행 시간을 제한합니다.
 사용자 데이터는 해당 계정 자체가 접근할 수 있어야 합니다. 원시 알림 비밀값은 웹 응답에 포함하지 않습니다.
-시계열 이력(`history.db`)과 컨트롤러 기록(`controller.db`)은 Python 표준 라이브러리 `sqlite3` WAL 모드로 저장하며, 기존 JSONL 파일은 첫 실행 시 1회 자동 임포트 후 백업으로 보존합니다.
+시계열 이력(`history.db`)은 크로스-UID 읽기 전용 호환을 위해 `DELETE` 저널 모드로, 컨트롤러 기록(`controller.db`)은 `WAL` 모드로 Python 표준 라이브러리 `sqlite3`에 저장합니다. 기존 JSONL 파일은 첫 실행 시 1회 자동 임포트 후 백업으로 보존합니다.
 
 개발 체크아웃은 하나이며 아래 경로는 설치기가 관리하는 실행 사본입니다. 별도의 `-public` 개발 경로는 필요하지 않습니다.
 CLI/guard는 사용자 `.local/lib/wsl-resource-guard`, 웹/컨트롤러는 `/opt/wsl-resource-guard`에 설치됩니다.
@@ -44,7 +44,7 @@ PSI에는 숫자 또는 null과 수집 상태가 있습니다. 집계 시 부분
 유닛이 참조하도록 전환하며, guard/컨트롤러는 기존 시스템 Python 실행 구조를 유지합니다.
 사용자/시스템 설치는 owner 잠금 안에서 충돌을 검사하고, daemon은 상태 디렉터리별 실행 잠금을 추가로 잡습니다.
 
-프로세스 종료는 snapshot의 PID·시작 시각·UID·보호 분류와 현재 대상을 비교하고 pidfd 신호를 사용합니다.
+프로세스 종료와 설정 즉시 반영(`SIGHUP`) 모두 snapshot/state의 PID·시작 시각·UID와 현재 대상을 비교하고 pidfd 신호를 사용합니다.
 root 컨트롤러의 실제 신호 전달도 소유자 UID·기본 GID·빈 보조 그룹으로 제한합니다.
 푸시 키 생성과 구독 등록/해제는 공통 잠금 안에서 처리하며, 잘못된 구독 하나가 다른 구독의 발송을 막지 않습니다.
 
@@ -65,6 +65,6 @@ Windows 동반 Go 에이전트(`wrg-host-agent.exe`)가 설치돼 있으면 Win3
 
 `actions.py`의 root 소유 `actions.json`은 짧은 미리보기와 조치 기록을 저장합니다. 확인된 전체 프로세스 신원·구성의 fingerprint와 사용자를 대조한 뒤, 첫 신호 전에 실행 상태를 영속화합니다. 동일 ID로 실행을 반복하지 않으며 원래 자식의 잔존을 root 종료와 별도로 확인합니다. 미리보기 120초, 기록 최대 128건이며 새 미리보기 생성 시 만료된 미사용 미리보기와 1일 이전 기록을 정리합니다. 임의 셸·경로·신호 번호는 API가 받지 않습니다.
 
-주요 API는 `/api/incidents`, `/api/targets/<id>`, `/api/actions/preview`, `/api/actions/<id>/execute`, `/api/actions/<id>/escalate`, `/api/actions/<id>`, `/api/settings/batch`, `/api/services/<id>/update`, `/api/services/<id>/logs/stream`, `/api/push/devices`, `/api/stream?metrics=1`입니다. 쓰기에는 기존 Origin·CSRF·Tailscale 경계가 적용됩니다. 구형 웹의 PID 단독/일괄 종료 경로는 제거됐으며 컨트롤러에서도 웹 UID의 직접 `kill`/`kill-stale`은 거부합니다. CLI 종료에도 공용 실행기·서비스 보호가 적용됩니다.
+주요 API는 `/api/incidents`, `/api/targets/<id>`, `/api/actions/preview`, `/api/actions/<id>/execute`, `/api/actions/<id>/escalate`, `/api/actions/<id>`, `/api/settings/batch`, `/api/services/<id>/update`, `/api/services/<id>/logs/stream`, `/api/push/devices`, `/api/support-bundle`, `/api/stream?metrics=1`(멀티탭 공유 팬아웃)입니다. 쓰기에는 기존 Origin·CSRF·Tailscale 경계가 적용됩니다. 구형 웹의 PID 단독/일괄 종료 경로는 제거됐으며 컨트롤러에서도 웹 UID의 직접 `kill`/`kill-stale`은 거부합니다. CLI 종료에도 공용 실행기·서비스 보호가 적용됩니다.
 
 서비스 워커는 같은 사건의 revision·관측 시각만 최대 256건 저장합니다. 웹 페이지·대화 제목·알림 본문은 캐시하지 않습니다. 알림 링크는 허용된 사건 ID로 같은 origin 안에서 만들며 다른 탭의 미완료 입력을 강제로 이동시키지 않습니다.

@@ -86,7 +86,8 @@ Paseo의 네트워크 재연결과 systemd의 프로세스 재시작 정책을 �
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -q
-node --check wsl_resource_guard/web/app.js
+(cd frontend && pnpm typecheck && pnpm build && pnpm test)
+node --check wsl_resource_guard/web/sw.js
 .venv/bin/python tests/browser_offline.py
 .venv/bin/python tests/integration_paseo_service.py
 ```
