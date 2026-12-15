@@ -32,6 +32,7 @@
 - **유지보수성·테스트·문서 정비**:
   - `webapp.create_app`과 `daemon.sample`을 모듈화해 순환 복잡도와 함수 길이를 대폭 낮췄습니다.
   - Node 기본 테스트 러너 기반 프론트엔드 단위·백엔드 계약 테스트(`frontend/tests/frontend.test.mjs`, 13건)를 CI에 추가하고, Python·Go 단위 테스트와 브라우저 fixture 계약을 보강했습니다.
+  - 개발 의존성 `filelock`을 `4.2.10` → `4.6.1`로 갱신해 `pip-audit` 취약점 30건을 해소했습니다(운영 웹 의존성 변경 없음).
 
 ## 0.4.1 — 2026-12-03
 
