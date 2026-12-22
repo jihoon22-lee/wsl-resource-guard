@@ -1,5 +1,13 @@
 # 변경 기록
 
+## 0.5.1 — 2026-12-22
+
+- **운영 버그 수정**:
+  - `OwnerHistoryDB.prune_storage(vacuum=True)`(`wrg storage prune --confirm`)가 새 CLI 프로세스에서 `_ensure_ready()` 직후 암묵적 트랜잭션을 커밋·autocommit 전환하지 않고 `VACUUM`을 호출해 `sqlite3.OperationalError: cannot VACUUM from within a transaction`이 발생하던 문제를 수정했습니다.
+  - `stabilize_recovery()`가 회복 확인 대기 중 생성하는 `Evaluation`에 `memory_diagnosis`를 보존하도록 수정해 회복 대기 구간에서도 Windows↔WSL 캐시 기아 진단이 정상 표시됩니다.
+- **프론트엔드 개발 의존성 보안 패치**:
+  - `frontend/package.json`의 `pnpm.overrides`로 `css-what`을 `>=8.1.0`으로 고정해 Dependabot 알림(`CVE-2026-141400`, `CVE-2026-141401` 등 `css-what <8.1.0` moderate 취약점)을 해소했습니다(빌드 도구 전용 의존성).
+
 ## 0.5.0 — 2026-12-22
 
 - **Gmail 과다 알림 방지 파이프라인 및 정확도 개선**:
