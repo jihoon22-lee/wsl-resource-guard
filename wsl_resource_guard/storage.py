@@ -307,12 +307,19 @@ class OwnerHistoryDB:
             );
             CREATE INDEX IF NOT EXISTS idx_disk_samples_day_ts
                 ON disk_samples(day, ts);
-            CREATE TABLE IF NOT EXISTS project_samples (
-                ts REAL NOT NULL,
-                project TEXT NOT NULL,
-                rss_kib INTEGER NOT NULL,
-                PRIMARY KEY (ts, project)
+            CREATE TABLE IF NOT EXISTS bucket_5m_meta (
+                bkt INTEGER PRIMARY KEY,
+                max_ts REAL NOT NULL,
+                n_ts INTEGER NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS project_bucket_5m (
+                bkt INTEGER NOT NULL,
+                project TEXT NOT NULL,
+                sum_rss_kib INTEGER NOT NULL,
+                peak_rss_kib INTEGER NOT NULL,
+                PRIMARY KEY (bkt, project)
+            ) WITHOUT ROWID;
+            DROP TABLE IF EXISTS project_samples;
             CREATE TABLE IF NOT EXISTS session_rollup (
                 session_key TEXT PRIMARY KEY,
                 provider TEXT,
@@ -338,6 +345,7 @@ class OwnerHistoryDB:
         metrics = record.get('metrics')
         if ts is None or not isinstance(metrics, dict):
             return
+        already_exists = conn.execute('SELECT 1 FROM resource_samples WHERE ts = ?', (ts,)).fetchone() is not None
         host, gpu = _extract_host_gpu(metrics)
         cpu_some, io_some = _extract_pressure(metrics)
         conn.execute(
@@ -441,16 +449,30 @@ class OwnerHistoryDB:
                     persistent = MAX(persistent, excluded.persistent)""",
                 (key, provider, pid, root_name, proj_name, ts - age, ts, ts, rss_kib, mcp_cnt, pers),
             )
-        for pname, total_kib in project_totals.items():
+        if project_totals and not already_exists:
+            bkt = int(ts // 300)
             conn.execute(
-                'INSERT OR REPLACE INTO project_samples(ts, project, rss_kib) VALUES (?,?,?)',
-                (ts, pname, total_kib),
+                """INSERT INTO bucket_5m_meta (bkt, max_ts, n_ts) VALUES (?, ?, 1)
+                   ON CONFLICT(bkt) DO UPDATE SET
+                       max_ts = MAX(max_ts, excluded.max_ts),
+                       n_ts = n_ts + 1""",
+                (bkt, ts),
             )
+            for pname, total_kib in project_totals.items():
+                conn.execute(
+                    """INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib) VALUES (?,?,?,?)
+                       ON CONFLICT(bkt, project) DO UPDATE SET
+                           sum_rss_kib = sum_rss_kib + excluded.sum_rss_kib,
+                           peak_rss_kib = MAX(peak_rss_kib, excluded.peak_rss_kib)""",
+                    (bkt, pname, total_kib, total_kib),
+                )
 
     def _backfill_rollups_if_needed(self, conn: sqlite3.Connection) -> None:
-        """One-time population of project_samples and session_rollup for pre-v0.5 databases."""
+        """One-time population of 5-minute project buckets and session_rollup for pre-v0.5 databases."""
         if conn.execute("SELECT value FROM meta WHERE key = 'rollups_v050'").fetchone() is not None:
             return
+        conn.execute('DELETE FROM bucket_5m_meta')
+        conn.execute('DELETE FROM project_bucket_5m')
         # Populate session_rollup directly in SQLite.
         conn.execute("""
             INSERT OR REPLACE INTO session_rollup (
@@ -462,21 +484,32 @@ class OwnerHistoryDB:
             FROM session_samples
             GROUP BY session_key
         """)
-        # Populate project_samples: single-project rows via fast SQL (using JSON1 for exact subproject), multi-project rows via Python.
+        # Populate compact 5-minute bucket metadata (4k rows for 14d).
         conn.execute("""
-            INSERT OR REPLACE INTO project_samples (ts, project, rss_kib)
-            SELECT ts,
-                   COALESCE(NULLIF(json_extract(projects_json, '$[0].project'), ''), NULLIF(project, ''), '(unknown)') AS proj,
-                   SUM(COALESCE(json_extract(projects_json, '$[0].rss_kib'), rss_kib))
+            INSERT OR REPLACE INTO bucket_5m_meta (bkt, max_ts, n_ts)
+            SELECT CAST(ts / 300 AS INTEGER) AS bkt, MAX(ts), COUNT(DISTINCT ts)
             FROM session_samples
-            WHERE instr(projects_json, '},{') = 0
-            GROUP BY ts, proj
+            GROUP BY bkt
+        """)
+        # Populate compact 5-minute project rollups (~20k rows for 14d instead of 130k raw rows).
+        conn.execute("""
+            INSERT OR REPLACE INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib)
+            SELECT CAST(ts / 300 AS INTEGER) AS bkt, proj, SUM(ts_rss), MAX(ts_rss)
+            FROM (
+                SELECT ts,
+                       COALESCE(NULLIF(json_extract(projects_json, '$[0].project'), ''), NULLIF(project, ''), '(unknown)') AS proj,
+                       SUM(COALESCE(json_extract(projects_json, '$[0].rss_kib'), rss_kib)) AS ts_rss
+                FROM session_samples
+                WHERE instr(projects_json, '},{') = 0
+                GROUP BY ts, proj
+            )
+            GROUP BY bkt, proj
         """)
         multi = conn.execute(
             "SELECT ts, projects_json FROM session_samples WHERE instr(projects_json, '},{') > 0"
         ).fetchall()
         if multi:
-            acc: dict[tuple[float, str], int] = {}
+            by_ts: dict[tuple[float, str], int] = {}
             for row in multi:
                 ts_f = float(row[0])
                 try:
@@ -486,12 +519,24 @@ class OwnerHistoryDB:
                 for part in parts:
                     if isinstance(part, dict):
                         pname = str(part.get('project') or '(unknown)')
-                        acc[(ts_f, pname)] = acc.get((ts_f, pname), 0) + int(part.get('rss_kib') or 0)
-            for (ts_f, pname), kib in acc.items():
+                        by_ts[(ts_f, pname)] = by_ts.get((ts_f, pname), 0) + int(part.get('rss_kib') or 0)
+            by_bkt: dict[tuple[int, str], list[int]] = {}
+            for (ts_f, pname), kib in by_ts.items():
+                key = (int(ts_f // 300), pname)
+                cur = by_bkt.get(key)
+                if cur is None:
+                    by_bkt[key] = [kib, kib]
+                else:
+                    cur[0] += kib
+                    if kib > cur[1]:
+                        cur[1] = kib
+            for (bkt, pname), (s_kib, p_kib) in by_bkt.items():
                 conn.execute(
-                    """INSERT INTO project_samples(ts, project, rss_kib) VALUES (?,?,?)
-                       ON CONFLICT(ts, project) DO UPDATE SET rss_kib = rss_kib + excluded.rss_kib""",
-                    (ts_f, pname, kib),
+                    """INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib) VALUES (?,?,?,?)
+                       ON CONFLICT(bkt, project) DO UPDATE SET
+                           sum_rss_kib = sum_rss_kib + excluded.sum_rss_kib,
+                           peak_rss_kib = MAX(peak_rss_kib, excluded.peak_rss_kib)""",
+                    (bkt, pname, s_kib, p_kib),
                 )
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('rollups_v050', ?)", (str(time.time()),))
 
@@ -543,7 +588,9 @@ class OwnerHistoryDB:
                 cutoff = ts - max(1, retention_days) * 86400
                 conn.execute('DELETE FROM resource_samples WHERE ts < ?', (cutoff,))
                 conn.execute('DELETE FROM session_samples WHERE ts < ?', (cutoff,))
-                conn.execute('DELETE FROM project_samples WHERE ts < ?', (cutoff,))
+                cutoff_bkt = int(cutoff // 300)
+                conn.execute('DELETE FROM bucket_5m_meta WHERE bkt < ?', (cutoff_bkt,))
+                conn.execute('DELETE FROM project_bucket_5m WHERE bkt < ?', (cutoff_bkt,))
                 conn.execute('DELETE FROM session_rollup WHERE last_seen < ?', (cutoff,))
             # Periodically reclaim freelist pages when incremental auto_vacuum is enabled.
             db_key = str(self.path)
@@ -682,7 +729,7 @@ class OwnerHistoryDB:
         return out
 
     def query_alert_rows(self, since: float) -> list[dict]:
-        """Fast lightweight scan for alert_episodes(): skips JSON parsing on normal rows."""
+        """Fast lightweight scan for alert_episodes(): collapses normal runs and caches reason JSON."""
         conn = _open_db(self.path, readonly=True)
         conn.row_factory = None
         try:
@@ -696,12 +743,24 @@ class OwnerHistoryDB:
         finally:
             conn.close()
         out: list[dict] = []
+        parsed_cache: dict[str, list] = {}
+        prev_normal = False
         for ts, sev, reasons_raw in rows:
-            out.append({
-                'timestamp': ts,
-                'severity': sev,
-                'reasons': json.loads(reasons_raw) if reasons_raw else [],
-            })
+            if sev == 'normal':
+                if prev_normal:
+                    continue
+                prev_normal = True
+                out.append({'timestamp': ts, 'severity': 'normal', 'reasons': []})
+                continue
+            prev_normal = False
+            if reasons_raw:
+                parsed = parsed_cache.get(reasons_raw)
+                if parsed is None:
+                    parsed = json.loads(reasons_raw)
+                    parsed_cache[reasons_raw] = parsed
+            else:
+                parsed = []
+            out.append({'timestamp': ts, 'severity': sev, 'reasons': parsed})
         return out
 
     def query_attribution(self, since: float, bucket_seconds: int, top: int = 7) -> dict:
@@ -709,40 +768,43 @@ class OwnerHistoryDB:
         conn = _open_db(self.path, readonly=True)
         conn.row_factory = None
         try:
-            has_rollup = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_samples'"
-            ).fetchone() is not None
-            if has_rollup and conn.execute(
-                "SELECT 1 FROM meta WHERE key = 'rollups_v050'"
-            ).fetchone() is not None:
-                return self._query_attribution_rollup(conn, since, step, top)
-            # Legacy read-only fallback for databases not yet upgraded by daemon write.
+            if step >= 300 and step % 300 == 0:
+                has_rollup = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_bucket_5m'"
+                ).fetchone() is not None
+                if has_rollup and conn.execute(
+                    "SELECT 1 FROM meta WHERE key = 'rollups_v050'"
+                ).fetchone() is not None:
+                    return self._query_attribution_rollup(conn, since, step, top)
+            # 1h range (step=60, ~300 rows) or pre-v0.5 read-only fallback.
             return self._query_attribution_legacy(conn, since, step, top)
         finally:
             conn.close()
 
     @staticmethod
     def _query_attribution_rollup(conn: sqlite3.Connection, since: float, step: int, top: int) -> dict:
+        factor = step // 300
+        min_bkt = int(since // 300)
         bkt_meta = conn.execute(
-            """SELECT CAST(ts / ? AS INTEGER) AS bkt, MAX(ts) AS max_ts, COUNT(DISTINCT ts) AS n_ts
-               FROM project_samples
-               WHERE ts >= ?
-               GROUP BY bkt
-               ORDER BY bkt ASC""",
-            (step, since),
+            """SELECT (bkt / ?) AS out_bkt, MAX(max_ts) AS max_ts, SUM(n_ts) AS n_ts
+               FROM bucket_5m_meta
+               WHERE bkt >= ?
+               GROUP BY out_bkt
+               ORDER BY out_bkt ASC""",
+            (factor, min_bkt),
         ).fetchall()
         if not bkt_meta:
             return {'keys': [], 'rows': []}
         buckets: dict[int, dict] = {
-            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}, 'peak': {}}
+            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}}
             for bkt, max_ts, n_ts in bkt_meta
         }
         agg = conn.execute(
-            """SELECT CAST(ts / ? AS INTEGER) AS bkt, project, SUM(rss_kib), MAX(rss_kib)
-               FROM project_samples
-               WHERE ts >= ?
-               GROUP BY bkt, project""",
-            (step, since),
+            """SELECT (bkt / ?) AS out_bkt, project, SUM(sum_rss_kib), MAX(peak_rss_kib)
+               FROM project_bucket_5m
+               WHERE bkt >= ?
+               GROUP BY out_bkt, project""",
+            (factor, min_bkt),
         ).fetchall()
         peaks: dict[str, int] = {}
         for bkt, proj, sum_rss, peak_rss in agg:

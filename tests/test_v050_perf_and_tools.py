@@ -119,7 +119,8 @@ class StorageRollupAndPruneTests(unittest.TestCase):
             conn = _open_db(db.path)
             try:
                 conn.execute("DELETE FROM meta WHERE key = 'rollups_v050'")
-                conn.execute("DELETE FROM project_samples")
+                conn.execute("DELETE FROM bucket_5m_meta")
+                conn.execute("DELETE FROM project_bucket_5m")
                 conn.execute("DELETE FROM session_rollup")
                 conn.commit()
             finally:

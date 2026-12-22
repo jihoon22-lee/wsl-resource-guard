@@ -232,14 +232,18 @@ def normalize(raw: dict) -> dict:
 _AGENT_DIR_LOCK = threading.Lock()
 _AGENT_DIR_CACHE: tuple[float, Path | None] = (0.0, None)
 _AGENT_DIR_TTL_SECONDS = 60.0
+_AGENT_SNAP_LOCK = threading.Lock()
+_AGENT_SNAP_CACHE: tuple[str, int, int, str, dict] | None = None
 _DISTRO_LOCK = threading.Lock()
 _DISTRO_CACHE: tuple[int, str] | None = None
 
 
 def _invalidate_agent_dir_cache() -> None:
-    global _AGENT_DIR_CACHE
+    global _AGENT_DIR_CACHE, _AGENT_SNAP_CACHE
     with _AGENT_DIR_LOCK:
         _AGENT_DIR_CACHE = (0.0, None)
+    with _AGENT_SNAP_LOCK:
+        _AGENT_SNAP_CACHE = None
 
 
 def _version_tuple(raw: object) -> tuple[int, ...]:
@@ -359,10 +363,29 @@ def windows_agent_dir(*, use_cache: bool = True) -> Path | None:
 
 def read_agent_snapshot(now: float, max_age: float = 120.0, *, distro: str = '') -> dict | None:
     """Read a fresh snapshot written by wrg-host-agent.exe; None if absent or stale."""
+    global _AGENT_SNAP_CACHE
     agent_dir = windows_agent_dir()
     if agent_dir is None:
         return None
     snap_path = agent_dir / 'host-snapshot.json'
+    want_distro = distro or _cached_distro_name()
+    try:
+        st = snap_path.stat()
+    except FileNotFoundError:
+        _invalidate_agent_dir_cache()
+        return None
+    except OSError:
+        return None
+    if st.st_size > MAX_OUTPUT_BYTES:
+        return None
+    cache_key = (str(snap_path), st.st_mtime_ns, st.st_size, want_distro)
+    with _AGENT_SNAP_LOCK:
+        cached = _AGENT_SNAP_CACHE
+    if cached is not None and cached[:4] == cache_key:
+        data_cached = cached[4]
+        if -30.0 <= now - float(data_cached['observed_at']) <= max_age:
+            return dict(data_cached)
+        return None
     try:
         raw_bytes = snap_path.read_bytes()
         if len(raw_bytes) > MAX_OUTPUT_BYTES:
@@ -386,13 +409,15 @@ def read_agent_snapshot(now: float, max_age: float = 120.0, *, distro: str = '')
     mounts = windows_mounts()
     for volume in data['volumes']:
         volume['mounted'] = volume['id'][0] in mounts
-    data['distro'] = distro or _cached_distro_name()
+    data['distro'] = want_distro
     data['vhd_path'] = _existing_vhd_path(data, mounts)
     if isinstance(raw.get('gpu'), dict):
         data['gpu'] = raw['gpu']
     data['source'] = 'windows-agent'
     data['agent_version'] = _text(raw.get('agent_version'), 24)
     data['observed_at'] = float(observed)
+    with _AGENT_SNAP_LOCK:
+        _AGENT_SNAP_CACHE = (*cache_key, dict(data))
     return data
 
 

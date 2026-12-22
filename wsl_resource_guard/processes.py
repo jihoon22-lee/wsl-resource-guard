@@ -229,14 +229,36 @@ def _launches_program(command: str, programs: frozenset[str]) -> bool:
     return script is not None and os.path.basename(script).split(".", 1)[0] in programs
 
 
+def _read_proc_bytes(path: str, limit: int = 16384) -> bytes | None:
+    """Fast raw read for /proc virtual files without Python TextIOWrapper overhead."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        chunk = os.read(fd, limit)
+        if len(chunk) < limit:
+            return chunk
+        chunks = [chunk]
+        remaining = limit - len(chunk)
+        while remaining > 0:
+            part = os.read(fd, remaining)
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: int | None = None) -> ProcessInfo | None:
     base = f"/proc/{pid}"
-    try:
-        with open(f"{base}/stat", "r", encoding="utf-8") as fh:
-            stat_text = fh.read()
-        with open(f"{base}/status", "r", encoding="utf-8") as fh:
-            status_text = fh.read()
-    except (OSError, UnicodeDecodeError):
+    stat_raw = _read_proc_bytes(f"{base}/stat", 4096)
+    status_raw = _read_proc_bytes(f"{base}/status", 8192)
+    if not stat_raw or not status_raw:
         return None
 
     uid = -1
@@ -245,40 +267,45 @@ def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: in
     swap = 0
     name = "?"
     state = "?"
-    for line in status_text.splitlines():
-        if line.startswith("Name:"):
-            name = line[5:].strip()
-        elif line.startswith("State:"):
-            parts = line[6:].split()
-            state = parts[0] if parts else "?"
-        elif line.startswith("Uid:"):
+    for line in status_raw.split(b"\n"):
+        if not line:
+            continue
+        first = line[0]
+        if first == 78 and line.startswith(b"Name:"):  # 'N'
+            name = line[5:].strip().decode("utf-8", errors="replace")
+        elif first == 83 and line.startswith(b"State:"):  # 'S'
+            parts = line[6:].split(None, 1)
+            state = parts[0].decode("ascii", errors="replace") if parts else "?"
+        elif first == 85 and line.startswith(b"Uid:"):  # 'U'
             try:
-                uid = int(line[4:].split()[0])
+                uid = int(line[4:].split(None, 1)[0])
             except (ValueError, IndexError):
                 return None
             if expected_uid is not None and uid != expected_uid:
                 return None
-        elif line.startswith("PPid:"):
+        elif first == 80 and line.startswith(b"PPid:"):  # 'P'
             try:
-                ppid = int(line[5:].split()[0])
+                ppid = int(line[5:].split(None, 1)[0])
             except (ValueError, IndexError):
                 return None
-        elif line.startswith("VmRSS:"):
-            try:
-                rss = int(line[6:].split()[0])
-            except (ValueError, IndexError):
-                return None
-        elif line.startswith("VmSwap:"):
-            try:
-                swap = int(line[7:].split()[0])
-            except (ValueError, IndexError):
-                return None
+        elif first == 86:  # 'V'
+            if line.startswith(b"VmRSS:"):
+                try:
+                    rss = int(line[6:].split(None, 1)[0])
+                except (ValueError, IndexError):
+                    return None
+            elif line.startswith(b"VmSwap:"):
+                try:
+                    swap = int(line[7:].split(None, 1)[0])
+                except (ValueError, IndexError):
+                    return None
+                break
 
     if expected_uid is not None and uid != expected_uid:
         return None
 
-    closing = stat_text.rfind(")")
-    fields = stat_text[closing + 2 :].split() if closing >= 0 else []
+    closing = stat_raw.rfind(b")")
+    fields = stat_raw[closing + 2 :].split() if closing >= 0 else []
     try:
         start_ticks = int(fields[19])
     except (ValueError, IndexError):
@@ -289,28 +316,29 @@ def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: in
     except (ValueError, IndexError):
         cpu_jiffies = 0
 
-    try:
-        with open(f"{base}/cmdline", "rb") as fh:
-            raw_command = fh.read()
+    raw_command = _read_proc_bytes(f"{base}/cmdline", 16384)
+    if raw_command:
         command = raw_command.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
-        argv = tuple(arg.decode('utf-8', errors='replace') for arg in raw_command.rstrip(b'\0').split(b'\0'))
-    except OSError:
+        argv = tuple(arg.decode("utf-8", errors="replace") for arg in raw_command.rstrip(b"\0").split(b"\0"))
+    else:
         command = ""
         argv = ()
     try:
         cwd = os.readlink(f"{base}/cwd")
     except OSError:
         cwd = ""
-    try:
-        cgroup = ""
-        with open(f"{base}/cgroup", "r", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.rstrip("\n").split(":", 2)
-                if len(parts) == 3 and parts[0] == "0":
-                    cgroup = parts[2]
+    cgroup_raw = _read_proc_bytes(f"{base}/cgroup", 4096)
+    cgroup = ""
+    if cgroup_raw:
+        for cline in cgroup_raw.split(b"\n"):
+            if cline.startswith(b"0::"):
+                cgroup = cline[3:].decode("utf-8", errors="replace")
+                break
+            if cline.startswith(b"0:"):
+                cparts = cline.split(b":", 2)
+                if len(cparts) == 3:
+                    cgroup = cparts[2].decode("utf-8", errors="replace")
                     break
-    except OSError:
-        cgroup = ""
 
     if process_start_ticks(pid) != start_ticks:
         return None
@@ -358,13 +386,11 @@ def scan_processes(uid: int | None = None) -> dict[int, ProcessInfo]:
 
 def process_start_ticks(pid: int) -> int | None:
     """Kernel start-time token for pid; a reused pid yields a different value."""
-    try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
-            stat_text = fh.read()
-    except OSError:
+    stat_raw = _read_proc_bytes(f"/proc/{pid}/stat", 4096)
+    if not stat_raw:
         return None
-    closing = stat_text.rfind(")")
-    fields = stat_text[closing + 2 :].split() if closing >= 0 else []
+    closing = stat_raw.rfind(b")")
+    fields = stat_raw[closing + 2 :].split() if closing >= 0 else []
     try:
         return int(fields[19])
     except (ValueError, IndexError):
@@ -542,16 +568,16 @@ def _root_assignments(processes: dict[int, ProcessInfo], roots: dict[int, str]) 
 def project_for_cwd(cwd: str, project_roots: list[str] | list[Path]) -> str | None:
     if not cwd:
         return None
-    path = Path(cwd)
+    norm_cwd = cwd.rstrip("/") if len(cwd) > 1 else cwd
     for raw_root in project_roots:
-        root = raw_root if isinstance(raw_root, Path) else Path(raw_root).expanduser()
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if not relative.parts:
+        root_str = str(raw_root) if isinstance(raw_root, Path) else os.path.expanduser(raw_root)
+        root_norm = root_str.rstrip("/") if len(root_str) > 1 else root_str
+        if norm_cwd == root_norm:
             return "(workspace)"
-        return relative.parts[0]
+        prefix = "/" if root_norm == "/" else root_norm + "/"
+        if norm_cwd.startswith(prefix):
+            rest = norm_cwd[len(prefix):]
+            return rest.split("/", 1)[0] if rest else "(workspace)"
     return None
 
 

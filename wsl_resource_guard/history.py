@@ -260,6 +260,7 @@ def alert_episodes(records: Iterable[dict], gap_seconds: int = 1800,
     budget = _Budget()
     current: dict | None = None
     previous_ts: float | None = None
+    label_cache: dict[object, str] = {}
     for record in records:
         ts = record.get('timestamp')
         if not isinstance(ts, (int, float)):
@@ -289,7 +290,10 @@ def alert_episodes(records: Iterable[dict], gap_seconds: int = 1800,
         if SEVERITY_RANK.get(severity, 1) > SEVERITY_RANK.get(current['worst_severity'], 0):
             current['worst_severity'] = severity
         for reason in record.get('reasons') or []:
-            label = reason_label(reason)
+            label = label_cache.get(reason)
+            if label is None:
+                label = reason_label(reason)
+                label_cache[reason] = label
             current['_labels'][label] = current['_labels'].get(label, 0) + 1
             current['_last'][label] = reason
         budget.keep(len(episodes), current)
