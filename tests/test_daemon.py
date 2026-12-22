@@ -526,7 +526,7 @@ class SampleStateTests(unittest.TestCase):
         return out
 
     def test_host_alert_needs_sustained_observations_not_one_reading_re_read(self) -> None:
-        ok = lambda value, commit=40.0: (value, commit, "ok")
+        ok = lambda value, commit=85.0: (value, commit, "ok")
         # One low reading re-read for a minute, then a normal one: nothing.
         self.assertEqual({r.severity for _, r in self.series([ok(1.5), ok(8)])}, {"normal"})
         # Three consecutive low readings (t, +60, +120): alerts at the third, not before.
@@ -553,7 +553,7 @@ class SampleStateTests(unittest.TestCase):
         self.assertEqual(self.series([ok(2.01, 89.99)] * 3)[-1][1].severity, "normal")
 
     def test_host_value_crossing_between_levels_keeps_alerting_and_escalates(self) -> None:
-        ok = lambda value: (value, 40.0, "ok")
+        ok = lambda value: (value, 85.0, "ok")
         # Hovering around the critical limit stays a warning: the warning clock never restarts.
         hover = self.series([ok(0.9), ok(1.1)] * 10)
         self.assertEqual({r.severity for at, r in hover if at >= 1120}, {"warning"})
@@ -585,8 +585,8 @@ class SampleStateTests(unittest.TestCase):
         self.assertTrue(any("Windows 호스트 조회 불가" in line for line in never.observations))
 
     def test_stale_host_value_keeps_an_open_alert_but_never_opens_one(self) -> None:
-        ok = lambda value: (value, 40.0, "ok")
-        failed = (1.5, 40.0, "timeout")
+        ok = lambda value: (value, 85.0, "ok")
+        failed = (1.5, 85.0, "timeout")
         kept = self.series([ok(1.5)] * 3 + [failed] * 4)
         self.assertEqual({r.severity for at, r in kept if at >= 1120}, {"warning"})
         self.assertIn("마지막 확인값", kept[-1][1].reasons[0])
@@ -608,7 +608,7 @@ class SampleStateTests(unittest.TestCase):
                     return sample(settings)[2]
             now = 1000.0
             for index in range(9):                         # three low observations, sampled every 15 s
-                result = run(now + index * 15, self.host(1.5, observed=1000.0 + (index // 4) * 60))
+                result = run(now + index * 15, self.host(1.5, commit_percent=85.0, observed=1000.0 + (index // 4) * 60))
             self.assertEqual(result.severity, "warning")
             good = self.host(8.0, observed=1135.0)
             self.assertEqual(run(1135.0, good).severity, "warning")           # one good reading is not a recovery
@@ -676,8 +676,8 @@ class SampleStateTests(unittest.TestCase):
                     return sample(settings)[2]
             # A sustained host warning goes stale; a WSL critical comes and goes.
             for index in range(9):
-                run(1000.0 + index * 15, self.host(1.5, observed=1000.0 + (index // 4) * 60))
-            stale = dict(self.host(1.5, observed=1120.0), status="timeout", error="응답 없음")
+                run(1000.0 + index * 15, self.host(1.5, commit_percent=85.0, observed=1000.0 + (index // 4) * 60))
+            stale = dict(self.host(1.5, commit_percent=85.0, observed=1120.0), status="timeout", error="응답 없음")
             run(1135.0, stale, available=1.0)
             self.assertEqual(run(1150.0, stale, available=1.0).severity, "critical")
             for index in range(1, 30):

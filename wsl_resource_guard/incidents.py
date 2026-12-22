@@ -437,9 +437,10 @@ def reconcile(previous: dict, conditions: list[dict], snapshot, metrics, setting
         ranks = {'warning': 1, 'critical': 2}
         escalated = ranks.get(condition['severity'], 0) > ranks.get(row['severity'], 0)
         last_crit = row.get('last_critical_at')
+        esc_cooldown = max(settings.critical_reminder_seconds, settings.escalation_cooldown_seconds)
         recent_crit = (condition['severity'] == 'critical'
                        and _plain_number(last_crit)
-                       and 0 <= now - float(last_crit) < settings.critical_reminder_seconds)
+                       and 0 <= now - float(last_crit) < esc_cooldown)
         new_revision = row['revision'] == 0 or (escalated and not recent_crit)
         if new_revision:
             row['revision'] += 1
@@ -599,6 +600,71 @@ def incident_message(row: dict, origin: str) -> tuple[str, str, str]:
     plain = body + ('\n' + url if url else '\n웹 주소 미설정: Resource Guard 웹의 경보 화면에서 확인하세요.')
     link = f'<p><a href="{html.escape(url, quote=True)}">원인과 영향 확인</a></p>' if url else ''
     rich = '<html><body><h2>' + html.escape(title) + '</h2><p>' + html.escape(body).replace('\n', '<br>') + '</p>' + link + '</body></html>'
+    return title, plain, rich
+
+
+def incident_digest_message(
+    items: list[dict],
+    origin: str,
+    *,
+    mode: str = 'burst',
+    cap_reached: bool = False,
+    daily_limit: int = 0,
+) -> tuple[str, str, str]:
+    """Build a single bundled email summarizing burst-coalesced or quiet-deferred incidents."""
+    import html
+    from urllib.parse import urlsplit
+    parsed = urlsplit(origin)
+    valid_origin = (parsed.scheme == 'https' and parsed.hostname and not parsed.username
+                    and not parsed.password and not parsed.query and not parsed.fragment
+                    and parsed.path in ('', '/'))
+    base_url = origin.rstrip('/') if valid_origin else ''
+    count = len(items)
+    has_crit = any(it.get('severity') == 'critical' and it.get('state') != 'resolved' for it in items)
+    if mode == 'morning':
+        title = f"야간 보류 경보 요약 · {count}건"
+        intro = f"야간 억제 시간 동안 보류된 경보 {count}건을 모아 요약합니다."
+    else:
+        title = f"경보 묶음 요약 · {count}건" + (" (Critical 포함)" if has_crit else "")
+        intro = f"짧은 시간 내 동시·연쇄 발생한 경보 {count}건을 1통의 메일로 묶어 전달합니다."
+    lines = [intro, ""]
+    html_items: list[str] = []
+    for idx, it in enumerate(items, start=1):
+        sev = str(it.get('severity') or 'warning').upper()
+        state = str(it.get('state') or 'active')
+        state_lbl = '회복 확인' if state == 'resolved' else sev
+        reason = str(it.get('reason') or it.get('key') or '경보')
+        obs = _time_text(it.get('observed_at')) or '확인 불가'
+        iid = str(it.get('id') or '')
+        link = f"{base_url}/#incident?id={iid}" if (base_url and IDENTIFIER.fullmatch(iid)) else ''
+        lines.append(f"{idx}. [{state_lbl}] {reason} (관측 {obs})")
+        if link:
+            lines.append(f"   {link}")
+        link_html = f' · <a href="{html.escape(link, quote=True)}">상세</a>' if link else ''
+        html_items.append(
+            f"<li><strong>[{html.escape(state_lbl)}]</strong> {html.escape(reason)} "
+            f"<span style='color:#64748b'>(관측 {html.escape(obs)})</span>{link_html}</li>"
+        )
+    if cap_reached and daily_limit > 0:
+        cap_note = (f"오늘 Gmail 경보 메일 일일 상한({daily_limit}통)에 도달했습니다. "
+                    "오늘 추가 경보는 대시보드와 푸시/토스트로 계속 알림되며 추가 메일은 발송하지 않습니다.")
+        lines.extend(["", cap_note])
+    else:
+        cap_note = ""
+    timeline_url = f"{base_url}/#timeline?tab=incidents" if base_url else ''
+    lines.append("")
+    lines.append("Tailscale 연결 후 원인과 영향을 확인하세요.")
+    if timeline_url:
+        lines.append(timeline_url)
+    plain = "\n".join(lines)
+    cap_html = f"<p style='color:#92400e;background:#fef3c7;padding:10px;border-radius:6px'>{html.escape(cap_note)}</p>" if cap_note else ""
+    tlink_html = f'<p><a href="{html.escape(timeline_url, quote=True)}">전체 사건 타임라인 보기</a></p>' if timeline_url else ''
+    rich = (
+        f"<html><body><h2>{html.escape(title)}</h2>"
+        f"<p>{html.escape(intro)}</p>"
+        f"<ol>{''.join(html_items)}</ol>"
+        f"{cap_html}{tlink_html}</body></html>"
+    )
     return title, plain, rich
 
 

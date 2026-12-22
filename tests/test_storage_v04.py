@@ -228,7 +228,7 @@ class ResidentWorkerTests(unittest.TestCase):
 class AlertPolicyV04Tests(unittest.TestCase):
     def test_n10_critical_hysteresis_and_reescalation_suppression(self):
         settings = Settings(warning_available_gib=4.0, critical_available_gib=2.0,
-                            critical_reminder_seconds=900)
+                            critical_reminder_seconds=900, escalation_cooldown_seconds=900)
         # Without previous_critical, 2.2 GiB is warning (above 2.0 critical).
         ev1 = daemon.evaluate(_metrics(2.2, ts=100), _snapshot(), settings)
         self.assertEqual(ev1.severity, 'normal')  # still in sustain for warning

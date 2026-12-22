@@ -90,6 +90,8 @@ class Evaluation:
     condition_since: dict[str, float] = field(default_factory=dict, repr=False)
     psi_alert: dict = field(default_factory=dict, repr=False)
     conditions: list[dict] = field(default_factory=list, repr=False)
+    critical_clear_since: dict[str, float] = field(default_factory=dict, repr=False)
+    memory_diagnosis: dict | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +135,64 @@ def oom_kill_victims(since: float) -> list[str]:
 HOST_UNOBSERVABLE_ALERT_SECONDS = 600
 
 
+def diagnose_memory_correlation(metrics: SystemMetrics, settings: Settings) -> dict | None:
+    """Cross-analyze Windows host RAM/Commit, vmmem, and WSL available RAM.
+
+    Distinguishes benign WSL/Windows cache occupancy (Windows AvailableBytes low
+    while Commit% is comfortable and WSL itself has ample free RAM) from real
+    Windows memory starvation.
+    """
+    host = metrics.host if isinstance(metrics.host, dict) else {}
+    if not host.get("schema") or host.get("status") != "ok":
+        return None
+    memory = host.get("memory")
+    if not isinstance(memory, dict):
+        return None
+    number = lambda value: type(value) in (int, float) and value == value and 0 <= value < 2**63
+    available, total = memory.get("available_bytes"), memory.get("total_bytes")
+    if not number(available):
+        return None
+    host_avail_gib = available / 2**30
+    host_total_gib = total / 2**30 if number(total) and total else None
+    used, limit_bytes = memory.get("commit_used_bytes"), memory.get("commit_limit_bytes")
+    commit_pct = (used / limit_bytes * 100.0) if (number(used) and number(limit_bytes) and limit_bytes > 0) else None
+    wsl_avail_gib = metrics.mem_available_gib
+    wsl_used_gib = max(0.0, metrics.mem_total_kib - metrics.mem_available_kib) / KIB_PER_GIB
+    vmmem_gib = (metrics.vmmem_bytes / 2**30) if number(metrics.vmmem_bytes) else None
+    vmmem_overhead_gib = (vmmem_gib - wsl_used_gib) if vmmem_gib is not None else None
+    warn_limit = settings.warning_host_available_gib
+    commit_gate = settings.host_ram_pressure_commit_percent
+    if warn_limit <= 0 or host_avail_gib > warn_limit:
+        return None
+    if commit_pct is not None and commit_gate > 0 and commit_pct < commit_gate:
+        reclaimable_hint = (
+            vmmem_overhead_gib is not None and vmmem_overhead_gib >= 3.0
+        ) or wsl_avail_gib >= 4.0
+        if reclaimable_hint:
+            vmmem_part = (
+                f" (vmmem {vmmem_gib:.1f} GiB · WSL 실사용 {wsl_used_gib:.1f} GiB)"
+                if vmmem_gib is not None
+                else ""
+            )
+            return {
+                "kind": "wsl_cache_starvation",
+                "severity": "info",
+                "title": "Windows 가용 RAM 낮음 · WSL/캐시 점유 추정 (실제 고갈 아님)",
+                "detail": (
+                    f"Windows 가용 RAM {host_avail_gib:.1f} GiB"
+                    + (f" / {host_total_gib:.1f} GiB" if host_total_gib else "")
+                    + f", 커밋 {commit_pct:.0f}% (게이트 {commit_gate:.0f}% 미만), "
+                    + f"WSL 내부 여유 {wsl_avail_gib:.1f} GiB{vmmem_part}."
+                ),
+                "hint": ".wslconfig의 autoMemoryReclaim=gradual 설정 또는 memory 상한 조정을 검토하세요.",
+                "host_available_gib": round(host_avail_gib, 2),
+                "host_commit_percent": round(commit_pct, 1),
+                "wsl_available_gib": round(wsl_avail_gib, 2),
+                **({"vmmem_gib": round(vmmem_gib, 2)} if vmmem_gib is not None else {}),
+            }
+    return None
+
+
 def _host_conditions(
     metrics: SystemMetrics,
     settings: Settings,
@@ -147,6 +207,8 @@ def _host_conditions(
     marked as not current; a value that was never observed alerts nothing.
     N10: applies critical hysteresis when a critical condition is already active.
     N11: raises a low-priority warning when Windows becomes unobservable for >= 10 min.
+    v0.5: gates host_ram behind Windows commit pressure unless available RAM falls
+    below host_ram_critical_floor_gib, eliminating cache-only false positives.
     """
     host = metrics.host if isinstance(metrics.host, dict) else {}
     if not host.get("schema"):
@@ -179,26 +241,46 @@ def _host_conditions(
     stale = "" if current else " (마지막 확인값 · 현재 조회 불가)"
     observed = float(observed)
     sustain = settings.host_alert_sustain_seconds
+    used, limit_bytes = memory.get("commit_used_bytes"), memory.get("commit_limit_bytes")
+    commit_pct = (used / limit_bytes * 100.0) if (number(used) and number(limit_bytes) and limit_bytes > 0) else None
     available, total = memory.get("available_bytes"), memory.get("total_bytes")
     if number(available):
         gib = available / 2**30
         whole = f" / {total / 2**30:.1f} GiB" if number(total) and total else ""
-        reason = f"Windows 가용 RAM {gib:.1f} GiB{whole}{stale}"
+        commit_gate = settings.host_ram_pressure_commit_percent
+        # Gate satisfied if gate is disabled (0), commit is unknown, or commit >= gate.
+        gate_passed = (commit_gate <= 0 or commit_pct is None or commit_pct >= commit_gate)
         crit_margin = (min(0.5, max(0.1, (settings.warning_host_available_gib - settings.critical_host_available_gib) * 0.25))
                        if "critical.host_ram" in prev_crit and settings.warning_host_available_gib > settings.critical_host_available_gib > 0 else 0.0)
-        for level, limit in (("critical", settings.critical_host_available_gib + crit_margin if settings.critical_host_available_gib > 0 else 0.0),
-                             ("warning", settings.warning_host_available_gib)):
-            if limit > 0 and gib <= limit:
-                conditions.append(AlertCondition(f"{level}.host_ram", level, reason, sustain, observed, current))
-    used, limit_bytes = memory.get("commit_used_bytes"), memory.get("commit_limit_bytes")
-    if number(used) and number(limit_bytes) and limit_bytes > 0:
-        percent = used / limit_bytes * 100
-        reason = f"Windows 커밋 {percent:.0f}% ({used / 2**30:.1f} / {limit_bytes / 2**30:.1f} GiB){stale}"
+        crit_limit = settings.critical_host_available_gib + crit_margin if settings.critical_host_available_gib > 0 else 0.0
+        warn_limit = settings.warning_host_available_gib
+        # Extreme floor overrides the commit gate when physical RAM is nearly exhausted.
+        floor = (
+            min(settings.critical_host_available_gib, settings.host_ram_critical_floor_gib)
+            if settings.critical_host_available_gib > 0 and settings.host_ram_critical_floor_gib > 0
+            else 0.0
+        )
+        floor_limit = floor + (min(0.15, floor * 0.25) if "critical.host_ram" in prev_crit and floor > 0 else 0.0)
+        commit_note = f", 커밋 {commit_pct:.0f}%" if commit_pct is not None else ""
+        reason = f"Windows 가용 RAM {gib:.1f} GiB{whole}{commit_note}{stale}"
+        if gate_passed:
+            for level, limit in (("critical", crit_limit), ("warning", warn_limit)):
+                if limit > 0 and gib <= limit:
+                    conditions.append(AlertCondition(f"{level}.host_ram", level, reason, sustain, observed, current))
+        else:
+            if floor_limit > 0 and gib <= floor_limit:
+                conditions.append(AlertCondition("critical.host_ram", "critical", reason, sustain, observed, current))
+            elif warn_limit > 0 and gib <= warn_limit:
+                observations.append(
+                    f"Windows 가용 RAM {gib:.1f} GiB{whole} · 커밋 {commit_pct:.0f}% (경보 게이트 {commit_gate:.0f}% 미만, 관찰 전용)"
+                )
+    if commit_pct is not None:
+        reason = f"Windows 커밋 {commit_pct:.0f}% ({used / 2**30:.1f} / {limit_bytes / 2**30:.1f} GiB){stale}"
         crit_margin = (min(2.0, max(0.5, (settings.critical_host_commit_percent - settings.warning_host_commit_percent) * 0.25))
                        if "critical.host_commit" in prev_crit and settings.critical_host_commit_percent > settings.warning_host_commit_percent > 0 else 0.0)
         for level, limit in (("critical", settings.critical_host_commit_percent - crit_margin if settings.critical_host_commit_percent > 0 else 0.0),
                              ("warning", settings.warning_host_commit_percent)):
-            if limit > 0 and percent >= limit:
+            if limit > 0 and commit_pct >= limit:
                 conditions.append(AlertCondition(f"{level}.host_commit", level, reason, sustain, observed, current))
     return conditions
 
@@ -212,12 +294,17 @@ def evaluate(
     oom_victims: list[str] | None = None,
     *,
     previous_critical: set[str] | None = None,
+    previous_sustained_critical: set[str] | None = None,
+    critical_clear_since: dict[str, float] | None = None,
     host_unobservable_since: float = 0.0,
     service_leaks: list[dict] | None = None,
 ) -> Evaluation:
     conditions: list[AlertCondition] = []
     observations: list[str] = []
     prev_crit = previous_critical or set()
+    prev_sustained_crit = previous_sustained_critical or set()
+    prev_clear_since = critical_clear_since or {}
+    memory_diagnosis = diagnose_memory_correlation(metrics, settings)
 
     for disk in metrics.disks:
         if disk.get("kind") != "windows":
@@ -390,6 +477,44 @@ def evaluate(
             )
         )
 
+    # Downgrade hysteresis: if a previously sustained critical condition rebounds
+    # into its companion warning band, keep it critical for critical_downgrade_sustain_seconds
+    # so 15-second boundary oscillations do not flap warning <-> critical.
+    next_clear_since: dict[str, float] = {}
+    if settings.critical_downgrade_sustain_seconds > 0 and prev_sustained_crit:
+        active_keys = {c.key for c in conditions}
+        warn_by_suffix = {
+            c.key.split(".", 1)[1]: c
+            for c in conditions
+            if c.severity == "warning" and "." in c.key
+        }
+        for crit_key in sorted(prev_sustained_crit):
+            if not crit_key.startswith("critical.") or crit_key in active_keys:
+                continue
+            suffix = crit_key.split(".", 1)[1]
+            companion = warn_by_suffix.get(suffix)
+            if companion is None:
+                continue
+            ref_ts = metrics.timestamp if companion.observed_at is None else min(companion.observed_at, metrics.timestamp)
+            try:
+                started_clear = float(prev_clear_since.get(crit_key, ref_ts))
+            except (TypeError, ValueError):
+                started_clear = ref_ts
+            if started_clear > ref_ts or started_clear < 0:
+                started_clear = ref_ts
+            if ref_ts - started_clear < settings.critical_downgrade_sustain_seconds:
+                next_clear_since[crit_key] = started_clear
+                conditions.append(
+                    AlertCondition(
+                        crit_key,
+                        "critical",
+                        companion.reason,
+                        sustain_seconds=0,
+                        observed_at=companion.observed_at,
+                        current=companion.current,
+                    )
+                )
+
     now = metrics.timestamp
     previous_since = condition_since or {}
     current_since: dict[str, float] = {}
@@ -420,10 +545,10 @@ def evaluate(
         wait = (f"{condition.severity}까지 {remaining}초" if condition.observed_at is None
                 else f"다음 관측에서도 이어지면 {condition.severity}")
         pending.append(f"{condition.reason} ({wait})")
-    # A host metric reports both levels so each keeps its own clock across a
+    # A host or held metric may report both levels so each keeps its own clock across a
     # crossing; only the higher sustained level is the alert.
     shadowed = {c.key.replace("critical.", "warning.", 1) for c in sustained
-                if c.severity == "critical" and ".host_" in c.key}
+                if c.severity == "critical"}
     sustained = [c for c in sustained if c.key not in shadowed]
     for condition in sustained:
         (critical if condition.severity == "critical" else warning).append(condition.reason)
@@ -448,6 +573,8 @@ def evaluate(
         condition_since=current_since,
         psi_alert=psi_alert,
         conditions=[{'key': c.key, 'severity': c.severity, 'reason': c.reason} for c in sustained],
+        critical_clear_since=next_clear_since,
+        memory_diagnosis=memory_diagnosis,
     )
 
 
@@ -958,6 +1085,16 @@ def sample(settings: Settings, persist: bool = True,
         prev_unobs = _state_float(state, "host_unobservable_since")
         host_unobservable_since = prev_unobs if 0 < prev_unobs <= now else now
     previous_critical = {key for key in condition_since if key.startswith("critical.")}
+    raw_prev_sustained = state.get("sustained_critical", []) if not sample_gap else []
+    previous_sustained_critical = (
+        {str(k) for k in raw_prev_sustained if isinstance(k, str) and k.startswith("critical.")}
+        if isinstance(raw_prev_sustained, list) else set()
+    )
+    raw_clear = state.get("critical_clear_since", {}) if not sample_gap else {}
+    critical_clear_since = (
+        {str(k): float(v) for k, v in raw_clear.items() if isinstance(v, (int, float))}
+        if isinstance(raw_clear, dict) else {}
+    )
     oom_victims = (
         oom_kill_victims(previous.timestamp)
         if previous and metrics.oom_kills > previous.oom_kills
@@ -967,6 +1104,8 @@ def sample(settings: Settings, persist: bool = True,
     evaluation = evaluate(
         metrics, snapshot, settings, previous, condition_since, oom_victims,
         previous_critical=previous_critical,
+        previous_sustained_critical=previous_sustained_critical,
+        critical_clear_since=critical_clear_since,
         host_unobservable_since=host_unobservable_since,
         service_leaks=service_leaks,
     )
@@ -1022,6 +1161,11 @@ def sample(settings: Settings, persist: bool = True,
         "observations": evaluation.observations,
         "pending_reasons": evaluation.pending_reasons,
         "condition_since": evaluation.condition_since,
+        "sustained_critical": sorted(
+            c["key"] for c in evaluation.conditions if c.get("severity") == "critical"
+        ),
+        "critical_clear_since": evaluation.critical_clear_since,
+        "memory_diagnosis": evaluation.memory_diagnosis,
         "normal_since": normal_since,
         "psi_alert": psi_alert,
         "psi_normal_since": psi_normal_since,
@@ -1095,6 +1239,7 @@ def apply_config_request(settings: Settings, shared_dir: Path = SHARED_DIR,
         _drive_row,
         is_web_editable,
         validate_batch_relations,
+        validate_web_routing,
         write_config_batch,
     )
     try:
@@ -1134,6 +1279,8 @@ def apply_config_request(settings: Settings, shared_dir: Path = SHARED_DIR,
                 typed = coerce_config_value(ckey, cval)
                 if ckey in ZERO_DISABLES_ALERT and typed == 0:
                     raise ValueError(f"{ckey}: 경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.")
+                if isinstance(typed, str):
+                    validate_web_routing(loaded, ckey, typed)
                 typed_changes[ckey] = typed
             typed_disks: dict[str, dict[str, float]] | None = None
             if raw_disks is not None:
@@ -1160,6 +1307,8 @@ def apply_config_request(settings: Settings, shared_dir: Path = SHARED_DIR,
             value = coerce_config_value(key, request.get("value"))
             if key in ZERO_DISABLES_ALERT and value == 0:
                 raise ValueError("경보를 끄는 값은 PC 터미널의 wrg config set으로만 설정할 수 있습니다.")
+            if isinstance(value, str):
+                validate_web_routing(loaded, key, value)
             check_relations(loaded, key, value)
             write_config_value(settings.config_path, key, value)
             result.update(ok=True, value=value, message=f"{key} = {value!r} 적용")
@@ -1327,6 +1476,7 @@ def _run_locked(settings: Settings) -> None:
         try:
             metrics, snapshot, evaluation = sample(settings, incident_mode=True)
             deliveries.update_settings(settings)
+            deliveries.wake()
             last_history, last_disk_history = record_history(
                 settings, metrics, snapshot, evaluation, last_history, last_disk_history
             )

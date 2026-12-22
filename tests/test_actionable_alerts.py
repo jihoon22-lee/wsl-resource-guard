@@ -234,12 +234,13 @@ class IncidentTests(unittest.TestCase):
         row = down['incidents'][0]
         self.assertEqual((row['severity'], row['revision']), ('warning', 1))
         self.assertEqual(row['transitions'][-1]['severity'], 'warning')
-        # N10: flapping back to critical within critical_reminder_seconds keeps revision.
+        # N10/v0.5: flapping back to critical within escalation_cooldown_seconds keeps revision.
         flap = self.update(down, [condition('critical.available_ram', 'critical')], 1030)
         self.assertEqual((flap['incidents'][0]['severity'], flap['incidents'][0]['revision']), ('critical', 1))
-        # After critical_reminder_seconds, re-escalation bumps revision.
-        down_later = self.update(flap, [condition('warning.available_ram')], 1000 + self.settings.critical_reminder_seconds)
-        up = self.update(down_later, [condition('critical.available_ram', 'critical')], 1015 + self.settings.critical_reminder_seconds)
+        # After escalation_cooldown_seconds, re-escalation bumps revision.
+        cooldown = max(self.settings.critical_reminder_seconds, self.settings.escalation_cooldown_seconds)
+        down_later = self.update(flap, [condition('warning.available_ram')], 1000 + cooldown)
+        up = self.update(down_later, [condition('critical.available_ram', 'critical')], 1015 + cooldown)
         self.assertEqual(up['incidents'][0]['revision'], 2)
 
     def test_lower_severity_recurrence_preserves_the_original_revision(self):
@@ -553,7 +554,10 @@ class IncidentTests(unittest.TestCase):
         from wsl_resource_guard.delivery import Delivery
         root = Path(directory); shared = root / 'shared'; shared.mkdir()
         settings = Settings(state_dir=str(root), secrets_path=root / 'secrets.json', windows_toast_enabled=False,
-                            discord_enabled=False, push_enabled=False, recovery_sustain_seconds=30)
+                            discord_enabled=False, push_enabled=False, recovery_sustain_seconds=30,
+                            alert_routing_warning='', email_recovery_notifications=True,
+                            email_burst_window_seconds=0, email_critical_reminder_seconds=900,
+                            email_daily_limit=50)
         settings.secrets_path.write_text(json.dumps(
             {'gmail_to': 'one@example.com', 'gmail_user': 'fixture', 'gmail_app_password': 'fixture'}))
         clock, sent = [1000], []
@@ -756,7 +760,7 @@ class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.shared=self.root/'shared';self.shared.mkdir()
-        self.settings=Settings(state_dir=str(self.root),secrets_path=self.root/'secrets.json',windows_toast_enabled=False,discord_enabled=False,webhook_enabled=False,push_enabled=False,reminder_cooldown_seconds=3600)
+        self.settings=Settings(state_dir=str(self.root),secrets_path=self.root/'secrets.json',windows_toast_enabled=False,discord_enabled=False,webhook_enabled=False,push_enabled=False,reminder_cooldown_seconds=3600,alert_routing_warning='',email_recovery_notifications=True,email_burst_window_seconds=0,email_critical_reminder_seconds=900,escalation_cooldown_seconds=900,critical_downgrade_sustain_seconds=0,email_daily_limit=50)
         self.settings.secrets_path.write_text(json.dumps({'gmail_to':'one@example.com,two@example.com','gmail_user':'fixture','gmail_app_password':'fixture'}))
         self.now=1000
         self.engine=Delivery(self.settings,self.shared,clock=lambda:self.now)
@@ -861,13 +865,15 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.calls),before+2)
 
     def test_idle_ticks_do_not_rewrite_the_ledger(self):
+        from wsl_resource_guard.delivery import LEDGER_STAMP_SECONDS
         self.engine.tick(send=self.send)
         inode=(self.root/'delivery.json').stat().st_ino
         self.now=1010;self.engine.tick(send=self.send)
         self.assertEqual((self.root/'delivery.json').stat().st_ino,inode)
-        self.now=1070;self.store['updated_at']=1070;atomic_write(self.root/'incidents.json',self.store)
+        stamp_at = 1000 + LEDGER_STAMP_SECONDS + 10
+        self.now=stamp_at;self.store['updated_at']=stamp_at;atomic_write(self.root/'incidents.json',self.store)
         self.engine.tick(send=self.send)
-        self.assertEqual(self.ledger()['updated_at'],1070)
+        self.assertEqual(self.ledger()['updated_at'],stamp_at)
 
     def test_flapping_condition_sends_one_alert_and_one_delayed_recovery(self):
         self.engine.tick(send=self.send)

@@ -28,6 +28,15 @@ QUIET_HOURS_RE = re.compile(r"^([01]?\d|2[0-3])(:[0-5]\d)?-([01]?\d|2[0-3])(:[0-
 # Canonical channel names accepted by alert_routing_warning / alert_routing_critical.
 VALID_ROUTING_CHANNELS = frozenset({"push", "windows_toast", "gmail", "discord", "webhook"})
 _ROUTING_ALIASES = {"toast": "windows_toast"}
+VALID_EMAIL_QUIET_MODES = frozenset({"off", "defer_all", "defer_except_emergency"})
+
+
+def parse_email_quiet_mode(raw: str) -> str:
+    token = raw.strip().lower()
+    if token not in VALID_EMAIL_QUIET_MODES:
+        allowed = ", ".join(sorted(VALID_EMAIL_QUIET_MODES))
+        raise ValueError(f"허용된 값({allowed}) 중 하나가 필요합니다.")
+    return token
 
 
 def parse_channel_routing(raw: str) -> str:
@@ -66,7 +75,32 @@ def allowed_channels_for_severity(settings: "Settings", severity: str) -> set[st
         if tok.strip()
     }
 
-# key: (kind, minimum, maximum, 설명) — kind는 int/float/bool/quiet
+def validate_web_routing(settings: "Settings", key: str, value: str, changes: dict[str, Any] | None = None) -> None:
+    """Web edits to alert_routing_* must keep at least one enabled channel active."""
+    if key not in ("alert_routing_warning", "alert_routing_critical"):
+        return
+    if not value.strip():
+        return  # Empty means all enabled channels.
+    selected = {
+        _ROUTING_ALIASES.get(tok.strip().lower(), tok.strip().lower())
+        for tok in value.split(",")
+        if tok.strip()
+    }
+    if not selected:
+        return
+    enabled_map = {
+        "push": settings.push_enabled,
+        "windows_toast": settings.windows_toast_enabled,
+        "gmail": settings.gmail_enabled,
+        "discord": settings.discord_enabled,
+        "webhook": settings.webhook_enabled,
+    }
+    enabled = {ch for ch, on in enabled_map.items() if on}
+    if enabled and not (selected & enabled):
+        raise ValueError(f"{key}: 웹 설정에서는 현재 활성화된 알림 채널을 최소 1개 이상 포함해야 합니다.")
+
+
+# key: (kind, minimum, maximum, 설명) — kind는 int/float/bool/quiet/channels/quiet_mode
 CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "warning_available_gib": ("float", 0.1, 1024, "Warning: 가용 RAM 임계값 (GiB)"),
     "critical_available_gib": ("float", 0.1, 1024, "Critical: 가용 RAM 임계값 (GiB)"),
@@ -82,6 +116,8 @@ CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "critical_disk_free_gib": ("float", 0, 100000, "Critical 예외: 여유가 이 용량(GiB) 이상이면 경보 안 함 (0=사용 안 함)"),
     "warning_host_available_gib": ("float", 0, 1024, "Warning: Windows 가용 RAM (GiB, 0=사용 안 함)"),
     "critical_host_available_gib": ("float", 0, 1024, "Critical: Windows 가용 RAM (GiB, 0=사용 안 함)"),
+    "host_ram_pressure_commit_percent": ("float", 0, 100, "Windows 가용 RAM 경보의 최소 커밋 게이트 (%, 0=게이트 끔)"),
+    "host_ram_critical_floor_gib": ("float", 0.1, 1024, "커밋 게이트와 무관하게 Critical로 판정할 Windows 가용 RAM 극단 하한 (GiB)"),
     "warning_host_commit_percent": ("float", 0, 100, "Warning: Windows 커밋 사용률 (%, 0=사용 안 함)"),
     "critical_host_commit_percent": ("float", 0, 100, "Critical: Windows 커밋 사용률 (%, 0=사용 안 함)"),
     "host_alert_sustain_seconds": ("int", 30, 3600, "Windows 호스트 경보 지속 시간 (초)"),
@@ -94,18 +130,25 @@ CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "history_interval_seconds": ("int", 10, 86400, "이력 기록 주기 (초)"),
     "retention_days": ("int", 1, 365, "이력 보존 일수"),
     "reminder_cooldown_seconds": ("int", 60, 604800, "Warning 재알림 간격 (초)"),
-    "critical_reminder_seconds": ("int", 60, 86400, "Critical 재알림 간격 (초)"),
+    "critical_reminder_seconds": ("int", 60, 86400, "Critical 재알림 간격 · 푸시/토스트 (초)"),
+    "critical_downgrade_sustain_seconds": ("int", 0, 3600, "Critical 해제 후 Warning 하향 전 유지 시간 (초)"),
+    "escalation_cooldown_seconds": ("int", 60, 86400, "동일 사건 Critical 재상승 시 재알림 억제 쿨다운 (초)"),
     "recovery_sustain_seconds": ("int", 10, 3600, "회복 판정 유지 시간 (초)"),
-    "recovery_notifications": ("bool", 0, 0, "회복 알림 사용"),
+    "recovery_notifications": ("bool", 0, 0, "회복 알림 사용 (푸시·토스트 등)"),
     "disk_refresh_seconds": ("int", 15, 3600, "디스크 측정 주기 (초)"),
     "process_warning_sustain_seconds": ("int", 10, 3600, "세션/MCP 경보 지속 시간 (초)"),
     "warning_available_sustain_seconds": ("int", 5, 600, "가용 RAM 경보 지속 시간 (초)"),
     "warning_psi_sustain_seconds": ("int", 5, 600, "PSI 경보 지속 시간 (초)"),
     "critical_psi_sustain_seconds": ("int", 5, 600, "Critical PSI 지속 시간 (초)"),
     "warning_swap_out_sustain_seconds": ("int", 5, 600, "swap-out 경보 지속 시간 (초)"),
-    "alert_quiet_hours": ("quiet", 0, 0, "Warning 재알림 억제 시간대 HH[:MM]-HH[:MM] (빈 값=해제)"),
-    "alert_routing_warning": ("channels", 0, 0, "Warning 경보 채널 필터 (예: push,discord · 빈 값=활성 채널 전체)"),
-    "alert_routing_critical": ("channels", 0, 0, "Critical 경보 채널 필터 (예: push,gmail,windows_toast · 빈 값=활성 채널 전체)"),
+    "alert_quiet_hours": ("quiet", 0, 0, "야간 억제 시간대 HH[:MM]-HH[:MM] (빈 값=해제)"),
+    "email_quiet_mode": ("quiet_mode", 0, 0, "야간 Gmail 정책 (defer_except_emergency/defer_all/off)"),
+    "email_daily_limit": ("int", 1, 100, "Gmail 일일 최대 경보 메일 수 (초과 시 당일 억제)"),
+    "email_burst_window_seconds": ("int", 0, 3600, "Gmail 동시·연쇄 경보 묶음 대기 창 (초, 0=즉시)"),
+    "email_critical_reminder_seconds": ("int", 300, 604800, "Gmail Critical 재알림 간격 (초)"),
+    "email_recovery_notifications": ("bool", 0, 0, "Gmail 회복 확인 메일 발송 (끄면 푸시·토스트만 회복 알림)"),
+    "alert_routing_warning": ("channels", 0, 0, "Warning 경보 채널 필터 (예: push,windows_toast · 빈 값=전체)"),
+    "alert_routing_critical": ("channels", 0, 0, "Critical 경보 채널 필터 (예: push,gmail,windows_toast · 빈 값=전체)"),
     "email_heartbeat_enabled": ("bool", 0, 0, "정기 이메일 heartbeat 사용"),
     "email_heartbeat_minute": ("int", 0, 59, "heartbeat 발송 분"),
     "windows_toast_enabled": ("bool", 0, 0, "Windows 토스트 알림 사용"),
@@ -128,9 +171,17 @@ ZERO_DISABLES_ALERT = frozenset({
 
 # Keys the dashboard may change (through the guard daemon): numeric
 # thresholds and intervals with fixed ranges, plus non-silencing schedule/quiet
-# controls. Channel switches and 0-disables-alert values stay terminal-only.
+# and channel-routing controls (routing validated to keep >=1 enabled channel).
+# Channel switches and 0-disables-alert values stay terminal-only.
 WEB_EDITABLE_KINDS = ("int", "float")
-WEB_EXTRA_EDITABLE_KEYS = frozenset({"alert_quiet_hours", "weekly_report_enabled"})
+WEB_EXTRA_EDITABLE_KEYS = frozenset({
+    "alert_quiet_hours",
+    "email_quiet_mode",
+    "email_recovery_notifications",
+    "alert_routing_warning",
+    "alert_routing_critical",
+    "weekly_report_enabled",
+})
 
 
 def is_web_editable(key: str) -> bool:
@@ -164,6 +215,8 @@ CONFIG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Windows 호스트", (
         "warning_host_available_gib",
         "critical_host_available_gib",
+        "host_ram_pressure_commit_percent",
+        "host_ram_critical_floor_gib",
         "warning_host_commit_percent",
         "critical_host_commit_percent",
         "host_alert_sustain_seconds",
@@ -179,9 +232,16 @@ CONFIG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("알림", (
         "reminder_cooldown_seconds",
         "critical_reminder_seconds",
+        "critical_downgrade_sustain_seconds",
+        "escalation_cooldown_seconds",
         "recovery_sustain_seconds",
         "recovery_notifications",
         "alert_quiet_hours",
+        "email_quiet_mode",
+        "email_daily_limit",
+        "email_burst_window_seconds",
+        "email_critical_reminder_seconds",
+        "email_recovery_notifications",
         "alert_routing_warning",
         "alert_routing_critical",
         "email_heartbeat_enabled",
@@ -255,6 +315,8 @@ def parse_config_value(key: str, raw: str):
         return raw
     if kind == "channels":
         return parse_channel_routing(raw)
+    if kind == "quiet_mode":
+        return parse_email_quiet_mode(raw)
     try:
         value = int(raw) if kind == "int" else float(raw)
     except ValueError:
@@ -280,6 +342,10 @@ def coerce_config_value(key: str, value: Any):
             if isinstance(value, str):
                 return parse_channel_routing(value)
             raise ValueError("쉼표 구분 채널 문자열이 필요합니다.")
+        if kind == "quiet_mode":
+            if isinstance(value, str):
+                return parse_email_quiet_mode(value)
+            raise ValueError("문자열 값이 필요합니다.")
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("숫자 값이 필요합니다.")
         # Check bounds before conversion: TOML integers may overflow a float.
@@ -581,10 +647,18 @@ class Settings:
     retention_days: int = 14
     reminder_cooldown_seconds: int = 21600
     critical_reminder_seconds: int = 900
-    # Warning reminder suppression window, e.g. "23-08" or "23:30-07:15".
-    # State transitions and critical alerts are never suppressed.
+    critical_downgrade_sustain_seconds: int = 120
+    escalation_cooldown_seconds: int = 7200
+    # Quiet hours window, e.g. "23-08" or "23:30-07:15".
     alert_quiet_hours: str = ""
-    alert_routing_warning: str = ""
+    # Quiet hours Gmail mode: defer_except_emergency | defer_all | off
+    email_quiet_mode: str = "defer_except_emergency"
+    email_daily_limit: int = 6
+    email_burst_window_seconds: int = 300
+    email_critical_reminder_seconds: int = 7200
+    email_recovery_notifications: bool = False
+    # By default Warning routes to instant channels (excluding Gmail); Critical uses all enabled channels.
+    alert_routing_warning: str = "push,windows_toast,discord,webhook"
     alert_routing_critical: str = ""
     email_heartbeat_enabled: bool = False
     email_heartbeat_minute: int = 0
@@ -627,6 +701,9 @@ class Settings:
     # use the host snapshot; 0 switches a level off.
     warning_host_available_gib: float = 2.0
     critical_host_available_gib: float = 1.0
+    # Require Windows commit pressure (>= 80%) for host_ram alerts unless RAM drops below the extreme floor.
+    host_ram_pressure_commit_percent: float = 80.0
+    host_ram_critical_floor_gib: float = 0.5
     warning_host_commit_percent: float = 90.0
     critical_host_commit_percent: float = 97.0
     host_alert_sustain_seconds: int = 120

@@ -217,7 +217,7 @@ class Controller:
 
     def _request_config_batch_locked(self, changes: object, disk_thresholds: object, actor: str) -> dict:
         from .config import (ZERO_DISABLES_ALERT, _drive_row, coerce_config_value,
-                             is_web_editable, validate_batch_relations)
+                             is_web_editable, validate_batch_relations, validate_web_routing)
         if changes is None:
             changes = {}
         if not isinstance(changes, dict) or len(changes) > 64:
@@ -253,6 +253,9 @@ class Controller:
                     typed_disks[letter] = row
         settings = self._owner_settings()
         try:
+            for ckey, cval in typed_changes.items():
+                if isinstance(cval, str):
+                    validate_web_routing(settings, ckey, cval)
             validate_batch_relations(settings, typed_changes, typed_disks)
         except ValueError as exc:
             raise ControlError(str(exc)) from None
@@ -277,12 +280,14 @@ class Controller:
 
     def _request_config_change_locked(self, key: object, value: object, actor: str) -> dict:
         from .config import (ZERO_DISABLES_ALERT, check_relations,
-                             coerce_config_value, is_web_editable)
+                             coerce_config_value, is_web_editable, validate_web_routing)
         if not isinstance(key, str) or not is_web_editable(key):
             raise ControlError('웹에서는 허용된 설정만 바꿀 수 있습니다.')
         try:
             typed = coerce_config_value(key, value)
             settings = self._owner_settings()
+            if isinstance(typed, str):
+                validate_web_routing(settings, key, typed)
             check_relations(settings, key, typed)
         except ValueError as exc:
             raise ControlError(f'{key}: {exc}') from None
@@ -1585,7 +1590,9 @@ class Controller:
                 'warning_available_gib', 'critical_available_gib',
                 'warning_psi_some_avg60', 'critical_psi_full_avg60',
                 'warning_swap_out_mib_per_minute',
-                'warning_disk_free_percent', 'critical_disk_free_percent')}
+                'warning_disk_free_percent', 'critical_disk_free_percent',
+                'warning_host_available_gib', 'critical_host_available_gib',
+                'host_ram_pressure_commit_percent')}
             result = {'collected_at': time.time(), 'daemon_updated_at': state.get('updated_at'),
                       'stale_after_seconds': max(60, settings.interval_seconds * 3),
                       'metrics': metrics, 'severity': state.get('severity', 'unknown'),
@@ -1602,12 +1609,14 @@ class Controller:
                                      'swap_kib': p.swap_kib, 'age_seconds': p.age_seconds}
                                     for p in top_other],
                       'leaks': self.service_memory_leaks(),
+                      'memory_diagnosis': state.get('memory_diagnosis'),
                       'snooze_until': self.snooze_until(),
                       'alerts': {'channels': self._owner_context()['channels'],
                                  'channel_errors': (state.get('last_channel_errors')
                                                     if isinstance(state.get('last_channel_errors'), dict) else {}),
                                  'email_heartbeat_enabled': settings.email_heartbeat_enabled,
-                                 'last_alert': state.get('last_alert'), 'last_email_status': state.get('last_email_status')}}
+                                 'last_alert': state.get('last_alert'), 'last_email_status': state.get('last_email_status'),
+                                 'gmail_policy': state.get('gmail_policy_summary')}}
             self._monitor_cache, self._monitor_at = result, now
             return result
 

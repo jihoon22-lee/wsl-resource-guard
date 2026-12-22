@@ -23,6 +23,8 @@
 | `version`, `updated_at`, `writer_pid`, `writer_start_ticks` | 형식 버전, 표본 시각, 기록한 프로세스의 신원 |
 | `severity`, `reasons`, `reason_severity`, `observations`, `pending_reasons` | 현재 판정과 그 근거, 근거별 위험도, 관찰 항목, 판정 대기 사유 |
 | `condition_since`, `normal_since`, `abnormal_since` | 조건별 지속 시작 시각, 정상·비정상 구간의 시작 |
+| `sustained_critical`, `critical_clear_since` | 직전 표본에서 지속 확인된 Critical 조건 키 목록과 하향 히스테리시스 해제 시작 시각 |
+| `memory_diagnosis` | Windows↔WSL 캐시 기아 상관 진단 요약(해당 없으면 null) |
 | `psi_alert`, `psi_normal_since` | PSI 경보의 독립 유지 상태 |
 | `host_unobservable_since` | Windows 호스트 관측 실패가 연속 시작된 시각 (N11 경보 판단용) |
 | `metrics` | 아래 "자원 값" |
@@ -86,14 +88,15 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 | 필드 | 내용 |
 |---|---|
 | `version`, `updated_at` | 형식 버전, 마지막 기록 |
-| `events` | 사건 `id`별 항목: `revision`, `state`, `alerted_at`, `next_reminder_at`, `recovery_keys`, `destinations` |
+| `events` | 사건 `id`별 항목: `revision`, `state`, `alerted_at`, `next_reminder_at`, `recovery_keys`, `notified_keys`, `channel_alerted_at`, `destinations` |
+| `gmail_policy` | Gmail 일일 발송 한도·버스트 묶음·야간 보류 상태(`day`, `sent_count`, `last_alert_sent_at`, `buffer`) |
 
 수신처 항목(`destinations`의 값)의 필드:
 
 | 필드 | 내용 |
 |---|---|
 | `channel`, `label` | 채널과 표시 이름. 수신 주소는 저장하지 않습니다 |
-| `status` | `pending`·`sending`·`accepted`·`retry`·`failed`·`unknown`·`skipped` |
+| `status` | `pending`·`sending`·`accepted`·`retry`·`failed`·`unknown`·`skipped`·`buffered`·`deferred`·`suppressed` |
 | `attempts`, `attempted_at`, `finished_at`, `next_at` | 시도 횟수와 시각, 다음 시도 가능 시각 |
 | `detail`, `reason` | 상태 설명 문구, 실패·재시도·미확인일 때의 짧은 원인 |
 
