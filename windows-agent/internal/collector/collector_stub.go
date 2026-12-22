@@ -15,12 +15,24 @@ type CachedSlow struct {
 	WSLList string
 	Lxss    []snapshot.LxssEntry
 	OSBuild string
+	GPUAt   time.Time
+	GPU     *snapshot.GPUSnapshot
 }
 
 func configureGPUCommand(_ *exec.Cmd) {}
 
-func Collect(ctx context.Context, _ *CachedSlow) (*snapshot.Payload, error) {
+func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 	now := time.Now()
+	var gpu *snapshot.GPUSnapshot
+	if slow == nil || slow.GPUAt.IsZero() || time.Since(slow.GPUAt) >= 60*time.Second {
+		gpu = CollectGPU(ctx)
+		if slow != nil {
+			slow.GPUAt = now
+			slow.GPU = gpu
+		}
+	} else {
+		gpu = slow.GPU
+	}
 	return &snapshot.Payload{
 		Schema:       snapshot.SchemaVersion,
 		Source:       "windows-agent",
@@ -31,6 +43,6 @@ func Collect(ctx context.Context, _ *CachedSlow) (*snapshot.Payload, error) {
 		Top:          []snapshot.TopProc{},
 		Volumes:      []snapshot.VolumeInfo{},
 		Lxss:         []snapshot.LxssEntry{},
-		GPU:          CollectGPU(ctx),
+		GPU:          gpu,
 	}, nil
 }

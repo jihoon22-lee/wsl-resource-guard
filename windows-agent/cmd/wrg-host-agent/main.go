@@ -42,6 +42,7 @@ func loadConfig(path string) AgentConfig {
 			TimeoutSeconds:     180,
 			ResumeGraceSeconds: 120,
 			ToastEnabled:       true,
+			ToastAppID:         notify.DefaultToastAppID,
 		},
 	}
 	raw, err := os.ReadFile(path)
@@ -97,6 +98,7 @@ func main() {
 
 	snapshotPath := filepath.Join(dataDir, "host-snapshot.json")
 	heartbeatPath := filepath.Join(dataDir, "wsl-heartbeat.json")
+	toastQueueDir := filepath.Join(dataDir, "toast-queue")
 	slow := &collector.CachedSlow{}
 	wd := watchdog.New(cfg.Config)
 	started := time.Now()
@@ -150,17 +152,22 @@ func main() {
 
 	ticker := time.NewTicker(time.Duration(cfg.IntervalSeconds) * time.Second)
 	defer ticker.Stop()
+	toastTicker := time.NewTicker(2 * time.Second)
+	defer toastTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			log.Printf("wrg-host-agent shutting down")
 			return
+		case <-toastTicker.C:
+			notify.DrainToastQueue(ctx, toastQueueDir, cfg.Config)
 		case <-ticker.C:
 			reloadConfigIfChanged(ticker)
 			if err := runOnce(); err != nil {
 				log.Printf("collect error: %v", err)
 			}
+			notify.DrainToastQueue(ctx, toastQueueDir, cfg.Config)
 		}
 	}
 }
