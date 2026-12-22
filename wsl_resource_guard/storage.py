@@ -1020,6 +1020,8 @@ class OwnerHistoryDB:
                 conn = _open_db(self.path, wal=False)
                 try:
                     self._ensure_ready(conn)
+                    conn.commit()
+                    conn.isolation_level = None
                     conn.execute('PRAGMA auto_vacuum = INCREMENTAL')
                     conn.execute('VACUUM')
                 finally:

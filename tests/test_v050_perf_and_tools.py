@@ -186,6 +186,8 @@ class StorageRollupAndPruneTests(unittest.TestCase):
             self.assertEqual(res_dry["removed_files"], 0)
             self.assertTrue(legacy_hist.exists())
 
+            # Simulate fresh CLI process (empty _ready_paths) so _ensure_ready runs before VACUUM.
+            OwnerHistoryDB._ready_paths.clear()
             res_confirm = db.prune_storage(dry_run=False, vacuum=True)
             self.assertEqual(res_confirm["removed_files"], 2)
             self.assertFalse(legacy_hist.exists())
@@ -199,6 +201,19 @@ class StorageRollupAndPruneTests(unittest.TestCase):
                 self.assertEqual(mode, 2)
             finally:
                 conn.close()
+
+    def test_stabilize_recovery_preserves_memory_diagnosis(self):
+        from wsl_resource_guard.daemon import Evaluation, stabilize_recovery
+        diag = {"kind": "wsl_cache_starvation", "title": "test", "detail": "detail"}
+        ev = Evaluation("normal", [], [], memory_diagnosis=diag)
+        held, _, recovered = stabilize_recovery(ev, "warning", ["old"], 1000.0, 990.0, Settings())
+        self.assertFalse(recovered)
+        self.assertEqual(held.memory_diagnosis, diag)
+
+        ev_pending = Evaluation("normal", [], [], pending_reasons=["waiting"], memory_diagnosis=diag)
+        held2, _, recovered2 = stabilize_recovery(ev_pending, "warning", ["old"], 1000.0, 990.0, Settings())
+        self.assertFalse(recovered2)
+        self.assertEqual(held2.memory_diagnosis, diag)
 
 
 class ProcessDetectionAndBatchUnitTests(unittest.TestCase):

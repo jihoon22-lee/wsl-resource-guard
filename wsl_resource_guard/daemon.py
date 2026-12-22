@@ -598,6 +598,7 @@ def stabilize_recovery(
             observations=evaluation.observations,
             pending_reasons=evaluation.pending_reasons,
             condition_since=evaluation.condition_since,
+            memory_diagnosis=evaluation.memory_diagnosis,
         )
         return held, 0.0, False
     started_at = normal_since if 0 < normal_since <= now else now
@@ -612,6 +613,7 @@ def stabilize_recovery(
         observations=evaluation.observations,
         pending_reasons=[f"정상 상태 확인 중 ({remaining}초 남음)"],
         condition_since=evaluation.condition_since,
+        memory_diagnosis=evaluation.memory_diagnosis,
     )
     return held, started_at, False
 
