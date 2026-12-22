@@ -1636,7 +1636,11 @@ class Controller:
                                                     if isinstance(state.get('last_channel_errors'), dict) else {}),
                                  'email_heartbeat_enabled': settings.email_heartbeat_enabled,
                                  'last_alert': state.get('last_alert'), 'last_email_status': state.get('last_email_status'),
-                                 'gmail_policy': state.get('gmail_policy_summary')}}
+                                 'gmail_policy': (
+                                     {**state['gmail_policy_summary'], 'daily_limit': settings.email_daily_limit}
+                                     if isinstance(state.get('gmail_policy_summary'), dict)
+                                     else None
+                                 )}}
             self._monitor_cache, self._monitor_at = result, now
             return result
 

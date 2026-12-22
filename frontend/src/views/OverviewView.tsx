@@ -96,7 +96,15 @@ export function OverviewView() {
   };
 
   const ramTone = mon.severity === 'critical' ? 'crit' : mon.severity === 'warning' ? 'warn' : ramPct >= 80 ? 'warn' : 'ok';
-  const psiTone = (psiFull ?? 0) >= 10 ? 'crit' : (psiSome ?? 0) >= 2 ? 'warn' : 'ok';
+  const critPsiFull = mon.thresholds?.critical_psi_full_avg60 ?? 10;
+  const warnPsiSome = mon.thresholds?.warning_psi_some_avg60 ?? 2;
+  const psiTone = (psiFull ?? 0) >= critPsiFull ? 'crit' : (psiSome ?? 0) >= warnPsiSome ? 'warn' : 'ok';
+  const gmailPolicy = mon.alerts?.gmail_policy;
+  const gmailBuffered = gmailPolicy?.buffered_count ?? 0;
+  const gmailDailyLimit = gmailPolicy?.daily_limit ?? 6;
+  const gmailSentCount = gmailPolicy?.sent_count ?? 0;
+  const gmailCapReached = Boolean(gmailPolicy && gmailDailyLimit > 0 && gmailSentCount >= gmailDailyLimit);
+  const memDiag = mon.memory_diagnosis;
 
   return (
     <div id="view-overview" class="view-stack">
@@ -111,6 +119,14 @@ export function OverviewView() {
           </span>
           {snoozeActive && (
             <Badge tone="info">재알림 일시 정지 중</Badge>
+          )}
+          {gmailCapReached && (
+            <Badge tone="warn">
+              Gmail 일일 상한 ({gmailSentCount}/{gmailDailyLimit})
+            </Badge>
+          )}
+          {!gmailCapReached && gmailBuffered > 0 && (
+            <Badge tone="info">Gmail 요약 대기 {gmailBuffered}건</Badge>
           )}
         </div>
         <div class="status-strip-actions">
@@ -140,9 +156,28 @@ export function OverviewView() {
         </section>
       )}
 
-      {/* Active alert / forecast / leak banners */}
-      {(mon.severity !== 'normal' || activeIncidents.length > 0 || urgentDisks.length > 0 || (mon.leaks && mon.leaks.length > 0)) && (
+      {/* Active alert / forecast / leak / memory correlation banners */}
+      {(mon.severity !== 'normal' || activeIncidents.length > 0 || urgentDisks.length > 0 || (mon.leaks && mon.leaks.length > 0) || Boolean(memDiag)) && (
         <section class="banner-stack">
+          {memDiag && (
+            <div class="alert-banner tone-info" id="memory-diagnosis-banner">
+              <div class="alert-banner-head">
+                <strong>{memDiag.title || 'Windows↔WSL 메모리 상관 진단'}</strong>
+                <a
+                  href="#storage"
+                  class="btn btn-sm btn-secondary"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigate('storage');
+                  }}
+                >
+                  .wslconfig 확인
+                </a>
+              </div>
+              <div>{memDiag.detail}</div>
+              {memDiag.hint && <div class="muted small">{memDiag.hint}</div>}
+            </div>
+          )}
           {(mon.reasons.length > 0 || mon.pending_reasons.length > 0) && (
             <div class={`alert-banner tone-${mon.severity === 'critical' ? 'crit' : 'warn'}`}>
               <div class="alert-banner-head">
@@ -258,7 +293,7 @@ export function OverviewView() {
           )}
         </article>
 
-        {primaryGpu ? (
+        {primaryGpu && (
           <article class="kpi-card metric">
             <div class="kpi-head">
               <span class="kpi-label">GPU · {primaryGpu.name}</span>
@@ -277,29 +312,29 @@ export function OverviewView() {
               VRAM {fmtMiB(gpuUsedMiB)} / {fmtMiB(gpuTotalMiB)}
             </div>
           </article>
-        ) : (
-          <article class="kpi-card metric">
-            <div class="kpi-head">
-              <span class="kpi-label">디스크 최저 여유</span>
-              {lowestDisk && <Badge tone={lowestDisk.severity === 'critical' ? 'crit' : lowestDisk.severity === 'warning' ? 'warn' : 'ok'}>{lowestDisk.id}</Badge>}
-            </div>
-            {lowestDisk ? (
-              <>
-                <div class="kpi-value mono">{fmtPercent(lowestDisk.available_percent, 1)} <span class="kpi-unit">여유</span></div>
-                <GaugeBar
-                  percent={lowestDisk.used_percent}
-                  tone={lowestDisk.severity === 'critical' ? 'crit' : lowestDisk.severity === 'warning' ? 'warn' : 'ok'}
-                  label={`${lowestDisk.id} 사용률`}
-                />
-                <div class="kpi-foot mono">
-                  {fmtGiBFromBytes(lowestDisk.available_bytes, 1)} / {fmtGiBFromBytes(lowestDisk.total_bytes, 0)}
-                </div>
-              </>
-            ) : (
-              <div class="kpi-foot muted">디스크 측정 대기 중</div>
-            )}
-          </article>
         )}
+
+        <article class="kpi-card metric">
+          <div class="kpi-head">
+            <span class="kpi-label">디스크 최저 여유</span>
+            {lowestDisk && <Badge tone={lowestDisk.severity === 'critical' ? 'crit' : lowestDisk.severity === 'warning' ? 'warn' : 'ok'}>{lowestDisk.id}</Badge>}
+          </div>
+          {lowestDisk ? (
+            <>
+              <div class="kpi-value mono">{fmtPercent(lowestDisk.available_percent, 1)} <span class="kpi-unit">여유</span></div>
+              <GaugeBar
+                percent={lowestDisk.used_percent}
+                tone={lowestDisk.severity === 'critical' ? 'crit' : lowestDisk.severity === 'warning' ? 'warn' : 'ok'}
+                label={`${lowestDisk.id} 사용률`}
+              />
+              <div class="kpi-foot mono">
+                {fmtGiBFromBytes(lowestDisk.available_bytes, 1)} / {fmtGiBFromBytes(lowestDisk.total_bytes, 0)}
+              </div>
+            </>
+          ) : (
+            <div class="kpi-foot muted">디스크 측정 대기 중</div>
+          )}
+        </article>
 
         <article class="kpi-card metric">
           <div class="kpi-head">

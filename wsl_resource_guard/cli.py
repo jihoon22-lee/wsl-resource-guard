@@ -179,7 +179,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     if evaluation.pending_reasons:
         print("판정 대기          " + "; ".join(evaluation.pending_reasons))
     if evaluation.memory_diagnosis:
-        print("메모리 진단        " + str(evaluation.memory_diagnosis.get("summary", "")))
+        title = str(evaluation.memory_diagnosis.get("title") or "")
+        detail = str(evaluation.memory_diagnosis.get("detail") or "")
+        print(f"메모리 진단        {title}" if title else f"메모리 진단        {detail}")
+        if title and detail:
+            print(f"  상세: {detail}")
         hint = evaluation.memory_diagnosis.get("hint")
         if hint:
             print(f"  권장 조치: {hint}")

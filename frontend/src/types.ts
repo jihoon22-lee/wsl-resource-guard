@@ -212,6 +212,46 @@ export interface ServiceLeak {
   hours: number;
 }
 
+export interface MemoryDiagnosis {
+  kind: 'wsl_cache_starvation' | string;
+  severity?: string;
+  title: string;
+  detail: string;
+  hint?: string;
+  host_available_gib?: number;
+  host_commit_percent?: number;
+  wsl_available_gib?: number;
+  vmmem_gib?: number | null;
+}
+
+export interface GmailPolicySummary {
+  day?: string;
+  sent_count?: number;
+  buffered_count?: number;
+  last_alert_sent_at?: number;
+  daily_limit?: number;
+}
+
+export interface SimulationBucket {
+  incidents: number;
+  critical_incidents: number;
+  estimated_emails: number;
+  daily_avg_emails: number;
+  peak_day_emails: number;
+  by_cause_incidents: Record<string, number>;
+  by_cause_emails: Record<string, number>;
+}
+
+export interface SimulationResult {
+  days: number;
+  sample_count: number;
+  applied_changes: Record<string, number | string | boolean>;
+  current: SimulationBucket;
+  proposed: SimulationBucket;
+  delta_emails: number;
+  reduction_percent: number;
+}
+
 export interface MonitorData {
   collected_at: number;
   daemon_updated_at?: number | null;
@@ -231,6 +271,7 @@ export interface MonitorData {
   stale_session_hours: number;
   top_other: OtherProcessRow[];
   leaks: ServiceLeak[];
+  memory_diagnosis?: MemoryDiagnosis | null;
   snooze_until?: number;
   alerts: {
     channels: Record<string, string>;
@@ -238,6 +279,7 @@ export interface MonitorData {
     email_heartbeat_enabled: boolean;
     last_alert?: number | null;
     last_email_status?: number | null;
+    gmail_policy?: GmailPolicySummary | null;
   };
 }
 
@@ -505,7 +547,7 @@ export interface ActionRecord {
 export interface ConfigRule {
   key: string;
   value: number | string | boolean | null;
-  kind: 'int' | 'float' | 'bool' | 'quiet' | 'channels';
+  kind: 'int' | 'float' | 'bool' | 'quiet' | 'channels' | 'quiet_mode';
   editable: boolean;
   min: number | null;
   max: number | null;
@@ -538,6 +580,7 @@ export interface SettingsData {
   channels: Record<string, string>;
   channel_errors: Record<string, string>;
   config_request?: ConfigRequestStatus;
+  interval_seconds?: number;
   weekly_report?: { slot?: string; sent_at?: number; status?: string };
   code_copies?: { level: string; detail: string; cli_commit?: string; web_commit?: string };
 }
