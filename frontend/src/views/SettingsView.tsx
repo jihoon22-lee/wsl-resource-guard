@@ -12,9 +12,30 @@ import {
   themeChoice,
   type ThemeChoice,
 } from '../store';
-import type { ConfigRequestStatus, ConfigRule } from '../types';
+import type { ConfigRequestStatus, ConfigRule, SimulationResult } from '../types';
 
 type SettingsTab = 'thresholds' | 'disks' | 'push' | 'diagnostics';
+
+const CHANNEL_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'push', label: 'Web Push' },
+  { id: 'windows_toast', label: 'Windows Toast' },
+  { id: 'gmail', label: 'Gmail' },
+  { id: 'discord', label: 'Discord' },
+  { id: 'webhook', label: 'Webhook' },
+];
+
+const QUIET_MODE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'defer_except_emergency', label: '긴급(OOM·WSL RAM)만 즉시, 나머지 아침 요약' },
+  { value: 'defer_all', label: '모두 야간 보류 후 아침 요약' },
+  { value: 'off', label: '야간 보류 끄기 (즉시 발송)' },
+];
+
+function parseChannels(raw: unknown): string[] {
+  return String(raw ?? '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
 
 const DISK_LIMIT_LABELS: Record<string, string> = {
   warning_free_percent: 'Warning 여유 비율 (%)',
@@ -39,6 +60,8 @@ export function SettingsView() {
   const [diskDrafts, setDiskDrafts] = useState<Record<string, Record<string, string>>>({});
   const [saving, setSaving] = useState(false);
   const [reqStatus, setReqStatus] = useState<ConfigRequestStatus | null>(null);
+  const [simBusy, setSimBusy] = useState(false);
+  const [simResult, setSimResult] = useState<SimulationResult | null>(null);
 
   // Push browser state
   const [pushRegistered, setPushRegistered] = useState<boolean | null>(null);
@@ -82,12 +105,17 @@ export function SettingsView() {
   }
 
   const ruleMap = new Map<string, ConfigRule>(data.rules.map((r) => [r.key, r]));
+  const enabledChannels = new Set(
+    CHANNEL_OPTIONS.filter((opt) => Boolean(ruleMap.get(`${opt.id}_enabled`)?.value)).map((opt) => opt.id)
+  );
 
   const dirtyKeys = Object.entries(drafts).filter(([key, val]) => {
     const orig = ruleMap.get(key);
     if (!orig) return false;
     if (orig.kind === 'bool') return Boolean(val) !== Boolean(orig.value);
-    if (orig.kind === 'quiet') return String(val) !== String(orig.value ?? '');
+    if (orig.kind === 'quiet' || orig.kind === 'channels' || orig.kind === 'quiet_mode') {
+      return String(val ?? '').trim() !== String(orig.value ?? '').trim();
+    }
     return Number(val) !== Number(orig.value);
   });
 
@@ -96,6 +124,52 @@ export function SettingsView() {
 
   const setRuleDraft = (rule: ConfigRule, val: string | boolean) => {
     setDrafts((prev) => ({ ...prev, [rule.key]: val }));
+  };
+
+  const toggleChannel = (rule: ConfigRule, currentRaw: unknown, channelId: string) => {
+    const cur = parseChannels(currentRaw);
+    let next: string[];
+    if (cur.length === 0) {
+      // Starting from "all active channels", toggling one channel selects all other channels.
+      next = CHANNEL_OPTIONS.map((c) => c.id).filter((id) => id !== channelId);
+    } else if (cur.includes(channelId)) {
+      next = cur.filter((id) => id !== channelId);
+    } else {
+      next = CHANNEL_OPTIONS.map((c) => c.id).filter((id) => cur.includes(id) || id === channelId);
+    }
+    if (next.length > 0 && enabledChannels.size > 0 && !next.some((id) => enabledChannels.has(id))) {
+      showNotice('웹에서는 최소 1개 이상의 활성 알림 채널을 유지해야 합니다.', 'warn');
+      return;
+    }
+    setRuleDraft(rule, next.join(','));
+  };
+
+  const buildDraftChanges = (): Record<string, number | string | boolean> => {
+    const changes: Record<string, number | string | boolean> = {};
+    for (const [key, val] of dirtyKeys) {
+      const rule = ruleMap.get(key)!;
+      if (rule.kind === 'bool') changes[key] = Boolean(val);
+      else if (rule.kind === 'quiet' || rule.kind === 'channels' || rule.kind === 'quiet_mode') {
+        changes[key] = String(val ?? '').trim();
+      } else if (rule.kind === 'int') changes[key] = parseInt(String(val), 10);
+      else changes[key] = parseFloat(String(val));
+    }
+    return changes;
+  };
+
+  const runSimulation = async () => {
+    setSimBusy(true);
+    try {
+      const res = await apiPost<SimulationResult>('/api/settings/simulate', {
+        changes: buildDraftChanges(),
+        days: 14,
+      });
+      setSimResult(res);
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : '14일 시뮬레이션 실행 실패', 'crit');
+    } finally {
+      setSimBusy(false);
+    }
   };
 
   const setDriveField = (drive: string, field: string, val: string) => {
@@ -111,7 +185,9 @@ export function SettingsView() {
   };
 
   const pollRequest = async (id: string) => {
-    for (let i = 0; i < 12; i++) {
+    const intervalSec = Number(data.interval_seconds || 10);
+    const maxAttempts = Math.min(40, Math.max(15, Math.ceil((intervalSec + 8) / 0.8)));
+    for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, 800));
       try {
         const st = await apiGet<ConfigRequestStatus>(`/api/settings/request?id=${encodeURIComponent(id)}`);
@@ -137,14 +213,7 @@ export function SettingsView() {
     if (totalDirty === 0) return;
     setSaving(true);
     try {
-      const changes: Record<string, number | string | boolean> = {};
-      for (const [key, val] of dirtyKeys) {
-        const rule = ruleMap.get(key)!;
-        if (rule.kind === 'bool') changes[key] = Boolean(val);
-        else if (rule.kind === 'quiet') changes[key] = String(val).trim();
-        else if (rule.kind === 'int') changes[key] = parseInt(String(val), 10);
-        else changes[key] = parseFloat(String(val));
-      }
+      const changes = buildDraftChanges();
       let diskThresholds: Record<string, Record<string, number>> | undefined;
       if (dirtyDrives.length > 0) {
         diskThresholds = {};
@@ -287,6 +356,14 @@ export function SettingsView() {
           <div class="btn-group">
             <button
               type="button"
+              class="btn btn-secondary btn-sm"
+              disabled={simBusy || saving}
+              onClick={() => void runSimulation()}
+            >
+              {simBusy ? '시뮬레이션 중…' : '14일 시뮬레이션'}
+            </button>
+            <button
+              type="button"
               class="btn btn-ghost btn-sm"
               disabled={saving}
               onClick={() => {
@@ -334,6 +411,73 @@ export function SettingsView() {
 
       {tab === 'thresholds' && (
         <div class="view-stack">
+          <section class="card sim-card" id="settings-simulator">
+            <div class="card-head">
+              <div>
+                <h2>14일 실측 알림 시뮬레이션</h2>
+                <p class="muted small">
+                  최근 14일 <code class="mono">history.db</code> 표본을 현재/변경 설정으로 리플레이해 예상 사건 수와 Gmail 발송량을 미리 확인합니다.
+                </p>
+              </div>
+              <div class="btn-group">
+                {simResult && (
+                  <button type="button" class="btn btn-ghost btn-sm" onClick={() => setSimResult(null)}>
+                    결과 닫기
+                  </button>
+                )}
+                <button
+                  type="button"
+                  id="run-simulation"
+                  class="btn btn-secondary btn-sm"
+                  disabled={simBusy}
+                  onClick={() => void runSimulation()}
+                >
+                  {simBusy ? '계산 중…' : totalDirty > 0 ? `변경안(${totalDirty}건) 시뮬레이션` : '현재 설정 시뮬레이션'}
+                </button>
+              </div>
+            </div>
+            {simResult && (
+              <div class="sim-panel">
+                <div class="sim-meta muted small">
+                  분석 표본 <strong class="mono">{simResult.sample_count.toLocaleString()}건</strong> ({simResult.days}일)
+                  {Object.keys(simResult.applied_changes).length > 0 && (
+                    <>
+                      {' '}
+                      · 감소율{' '}
+                      <Badge tone={simResult.reduction_percent >= 50 ? 'ok' : simResult.delta_emails > 0 ? 'warn' : 'info'}>
+                        {simResult.delta_emails <= 0 ? `-${simResult.reduction_percent.toFixed(1)}%` : `+${simResult.delta_emails}통`}
+                      </Badge>
+                    </>
+                  )}
+                </div>
+                <div class="sim-grid">
+                  <div class="sim-col">
+                    <div class="kpi-label">현재 설정</div>
+                    <div class="kpi-value mono">{simResult.current.estimated_emails}통 <span class="kpi-unit">Gmail</span></div>
+                    <div class="muted small mono">
+                      사건 {simResult.current.incidents}건 (위험 {simResult.current.critical_incidents}건) · 일평균 {simResult.current.daily_avg_emails.toFixed(2)}통 · 피크 {simResult.current.peak_day_emails}통
+                    </div>
+                  </div>
+                  <div class="sim-col">
+                    <div class="kpi-label">{Object.keys(simResult.applied_changes).length > 0 ? '변경안 예상' : '기준선'}</div>
+                    <div class="kpi-value mono">{simResult.proposed.estimated_emails}통 <span class="kpi-unit">Gmail</span></div>
+                    <div class="muted small mono">
+                      사건 {simResult.proposed.incidents}건 (위험 {simResult.proposed.critical_incidents}건) · 일평균 {simResult.proposed.daily_avg_emails.toFixed(2)}통 · 피크 {simResult.proposed.peak_day_emails}통
+                    </div>
+                  </div>
+                </div>
+                {Object.keys(simResult.proposed.by_cause_emails || {}).length > 0 && (
+                  <div class="cell-tags">
+                    <span class="muted small">예상 Gmail 원인:</span>
+                    {Object.entries(simResult.proposed.by_cause_emails).map(([cause, count]) => (
+                      <Badge key={cause} tone="muted">{cause}: {count}통</Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
           {data.groups.map((group) => {
             const groupRules = data.rules.filter((r) => r.group === group);
             if (groupRules.length === 0) return null;
@@ -379,6 +523,46 @@ export function SettingsView() {
                                 onInput={(e) => setRuleDraft(rule, (e.target as HTMLInputElement).value)}
                                 aria-label={rule.key}
                               />
+                            ) : rule.kind === 'quiet_mode' ? (
+                              <select
+                                class="input input-sm"
+                                value={String(currentVal ?? 'defer_except_emergency')}
+                                onChange={(e) => setRuleDraft(rule, (e.target as HTMLSelectElement).value)}
+                                aria-label={rule.key}
+                              >
+                                {QUIET_MODE_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : rule.kind === 'channels' ? (
+                              <div class="channel-pills" role="group" aria-label={rule.key}>
+                                <button
+                                  type="button"
+                                  class={`channel-pill${parseChannels(currentVal).length === 0 ? ' is-selected' : ''}`}
+                                  onClick={() => setRuleDraft(rule, '')}
+                                >
+                                  전체 활성 채널
+                                </button>
+                                {CHANNEL_OPTIONS.map((opt) => {
+                                  const selectedList = parseChannels(currentVal);
+                                  const isSelected = selectedList.length === 0 || selectedList.includes(opt.id);
+                                  const isEnabled = enabledChannels.size === 0 || enabledChannels.has(opt.id);
+                                  return (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      class={`channel-pill${isSelected ? ' is-selected' : ''}${!isEnabled ? ' is-disabled-ch' : ''}`}
+                                      onClick={() => toggleChannel(rule, currentVal, opt.id)}
+                                      title={isEnabled ? opt.label : `${opt.label} (현재 비활성 채널)`}
+                                    >
+                                      {opt.label}
+                                      {!isEnabled ? ' (끔)' : ''}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             ) : (
                               <input
                                 type="number"
@@ -392,7 +576,11 @@ export function SettingsView() {
                               />
                             )
                           ) : (
-                            <span class="mono small muted">{String(rule.value)}</span>
+                            <span class="mono small muted">
+                              {rule.kind === 'channels' && String(rule.value ?? '').trim() === ''
+                                ? '전체 활성 채널'
+                                : String(rule.value)}
+                            </span>
                           )}
                         </div>
                       </div>

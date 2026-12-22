@@ -3,6 +3,17 @@ history_interval_seconds = 60
 retention_days = 14
 reminder_cooldown_seconds = 21600
 critical_reminder_seconds = 900
+critical_downgrade_sustain_seconds = 120
+escalation_cooldown_seconds = 7200
+# Optional quiet hours window, e.g. "23-08" or "23:30-07:15".
+alert_quiet_hours = ""
+# Gmail alert hygiene defaults: Critical-only routing, 5m burst coalescing, 2h critical reminder,
+# daily cap (6/day), quiet-hours deferral -> morning digest (OOM/WSL RAM critical breakthrough).
+email_quiet_mode = "defer_except_emergency"
+email_daily_limit = 6
+email_burst_window_seconds = 300
+email_critical_reminder_seconds = 7200
+email_recovery_notifications = false
 email_heartbeat_enabled = false
 # Send the routine Gmail status during this minute of every local clock hour.
 email_heartbeat_minute = 0
@@ -37,6 +48,9 @@ stale_session_hours = 48.0
 # Windows host alerts, from what Windows itself reports (0 switches a level off).
 warning_host_available_gib = 2.0
 critical_host_available_gib = 1.0
+# Gate host_ram alerts behind Windows commit pressure unless available RAM falls below the floor.
+host_ram_pressure_commit_percent = 80.0
+host_ram_critical_floor_gib = 0.5
 warning_host_commit_percent = 90.0
 critical_host_commit_percent = 97.0
 host_alert_sustain_seconds = 120
@@ -55,9 +69,10 @@ wsl_vhd_path = ""
 windows_toast_enabled = true
 gmail_enabled = true
 discord_enabled = true
-# Optional severity-based channel routing (empty = all enabled channels).
-# alert_routing_warning = "toast,push"
-# alert_routing_critical = "toast,gmail,discord,webhook,push"
+# Severity-based channel routing (empty = all enabled channels).
+# Warning defaults to instant channels (excluding Gmail) to prevent inbox fatigue.
+alert_routing_warning = "push,windows_toast,discord,webhook"
+alert_routing_critical = ""
 toast_app_id = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
 
 state_dir = "~/.local/state/wsl-resource-guard"

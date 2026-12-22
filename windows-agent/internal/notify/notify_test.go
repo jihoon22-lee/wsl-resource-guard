@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/watchdog"
 )
@@ -91,5 +94,51 @@ func TestSendEventOverHTTPSDispatchesDiscordAndWebhook(t *testing.T) {
 	}, watchdog.Event{Kind: watchdog.EventStale, Title: "WSL Down", Message: "No heartbeat", Distro: "Ubuntu"})
 	if hits != 2 {
 		t.Fatalf("expected 2 HTTPS webhook hits, got %d", hits)
+	}
+}
+
+func TestSanitizeAppIDAndDrainToastQueue(t *testing.T) {
+	if got := sanitizeAppID("Custom.App_1!Main"); got != "Custom.App_1!Main" {
+		t.Fatalf("unexpected sanitized appID: %q", got)
+	}
+	if got := sanitizeAppID("bad'; Remove-Item C:\\"); got != DefaultToastAppID {
+		t.Fatalf("injection appID must fall back to default, got %q", got)
+	}
+	dir := t.TempDir()
+	now := time.Unix(1790000000, 0)
+	// Valid toast
+	valid, _ := json.Marshal(ToastRequest{
+		Schema:    1,
+		CreatedAt: float64(now.Unix() - 5),
+		Title:     "WSL Alert",
+		Body:      "RAM low",
+		AppID:     "My.App!Id",
+	})
+	_ = os.WriteFile(filepath.Join(dir, "01-valid.json"), valid, 0600)
+	// Stale toast (>120s old)
+	stale, _ := json.Marshal(ToastRequest{
+		Schema:    1,
+		CreatedAt: float64(now.Unix() - 300),
+		Title:     "Old Alert",
+		Body:      "Expired",
+	})
+	_ = os.WriteFile(filepath.Join(dir, "02-stale.json"), stale, 0600)
+	// Corrupt file
+	_ = os.WriteFile(filepath.Join(dir, "03-corrupt.json"), []byte("{not-json"), 0600)
+
+	var dispatched []string
+	count := DrainToastQueueWithSender(context.Background(), dir, watchdog.Config{
+		ToastEnabled: true,
+		ToastAppID:   DefaultToastAppID,
+	}, now, func(_ context.Context, title, body, appID string) error {
+		dispatched = append(dispatched, title+"|"+body+"|"+appID)
+		return nil
+	})
+	if count != 1 || len(dispatched) != 1 || dispatched[0] != "WSL Alert|RAM low|My.App!Id" {
+		t.Fatalf("unexpected dispatched toasts: count=%d dispatched=%v", count, dispatched)
+	}
+	remaining, _ := os.ReadDir(dir)
+	if len(remaining) != 0 {
+		t.Fatalf("expected toast queue drained completely, remaining=%d", len(remaining))
 	}
 }

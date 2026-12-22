@@ -103,6 +103,45 @@ class HostBridgeAgentTests(unittest.TestCase):
         self.assertEqual(gpu_sum['used_bytes'], 1024 * 2**20)
         self.assertEqual(gpu_sum['total_bytes'], 12288 * 2**20)
 
+    def test_enqueue_agent_toast_requires_v050_agent_and_writes_queue_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            now = 1700000100.0
+            # Legacy 0.4.2 agent does not watch toast-queue -> must return False so PowerShell fallback runs.
+            legacy = self._agent_payload(now - 5)
+            legacy['agent_version'] = '0.4.2'
+            (Path(tmp) / 'host-snapshot.json').write_text(json.dumps(legacy))
+            with patch.dict(os.environ, {'WRG_WINDOWS_AGENT_DIR': tmp}):
+                self.assertFalse(hostbridge.enqueue_agent_toast('T', 'B', 'App', now=now))
+            # v0.5.0 agent watches toast-queue -> writes atomic JSON request cleanly.
+            modern = self._agent_payload(now - 5)
+            modern['agent_version'] = '0.5.0'
+            (Path(tmp) / 'host-snapshot.json').write_text(json.dumps(modern))
+            with patch.dict(os.environ, {'WRG_WINDOWS_AGENT_DIR': tmp}):
+                self.assertTrue(hostbridge.enqueue_agent_toast('Title', 'Body', 'My.App!Id', now=now))
+            files = list((Path(tmp) / 'toast-queue').glob('*.json'))
+            self.assertEqual(len(files), 1)
+            req = json.loads(files[0].read_text())
+            self.assertEqual((req['schema'], req['title'], req['body'], req['app_id']), (1, 'Title', 'Body', 'My.App!Id'))
+
+    def test_windows_toast_uses_agent_queue_first_and_retries_interop_fallback(self) -> None:
+        import subprocess
+        from wsl_resource_guard.config import Settings
+        from wsl_resource_guard.notifications import Notifier
+        notifier = Notifier(Settings())
+        with patch.object(hostbridge, 'enqueue_agent_toast', return_value=True):
+            res = notifier._deliver_windows_toast('Hello', 'World')
+            self.assertTrue(res.sent)
+            self.assertEqual(res.detail, 'queued via windows-agent')
+        # Fallback path: retry once on transient vsock/Invalid argument error.
+        fail = subprocess.CompletedProcess(['ps'], 1, b'', b'<3>WSL ERROR: UtilAcceptVsock:273: accept4 failed 110\n')
+        ok = subprocess.CompletedProcess(['ps'], 0, b'', b'')
+        with (patch.object(hostbridge, 'enqueue_agent_toast', return_value=False),
+              patch.object(hostbridge, 'run_powershell', side_effect=[fail, ok]) as run_ps,
+              patch('wsl_resource_guard.notifications.time.sleep')):
+            res = notifier._deliver_windows_toast('Hello', 'World')
+            self.assertTrue(res.sent)
+            self.assertEqual(run_ps.call_count, 2)
+
 
 if __name__ == '__main__':
     unittest.main()

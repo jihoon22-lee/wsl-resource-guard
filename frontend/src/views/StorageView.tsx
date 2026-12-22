@@ -29,6 +29,24 @@ export function StorageView() {
   const wslCfg = host?.wslconfig;
   const hostTotalGiB = host?.memory?.total_bytes ? host.memory.total_bytes / 1024 ** 3 : null;
 
+  const toWindowsVhdPath = (raw?: string | null): string | null => {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    const mntMatch = trimmed.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
+    if (mntMatch) {
+      return `${mntMatch[1].toUpperCase()}:\\${mntMatch[2].replace(/\//g, '\\')}`;
+    }
+    if (/^[a-zA-Z]:\\/.test(trimmed)) return trimmed;
+    return null;
+  };
+  const defaultDistro = (host?.distros || []).find((d) => d.default && d.vhd_dir) || (host?.distros || []).find((d) => d.vhd_dir);
+  const distroVhdPath = defaultDistro?.vhd_dir
+    ? defaultDistro.vhd_dir.toLowerCase().endsWith('.vhdx')
+      ? defaultDistro.vhd_dir
+      : `${defaultDistro.vhd_dir.replace(/[\\/]+$/, '')}\\ext4.vhdx`
+    : null;
+  const vhdWinPath = toWindowsVhdPath(wslDisk?.vhd?.path) || toWindowsVhdPath(distroVhdPath) || distroVhdPath || '<ext4.vhdx 경로>';
+
   const wslConfigTips: string[] = [];
   if (wslCfg && wslCfg.present !== null) {
     if (!wslCfg.auto_memory_reclaim || wslCfg.auto_memory_reclaim.toLowerCase() === 'disabled') {
@@ -46,8 +64,8 @@ export function StorageView() {
     const cmd = [
       '# 1) Windows PowerShell(관리자)에서 WSL 종료',
       'wsl --shutdown',
-      '# 2) ext4.vhdx 경로 확인 후 압축 (Hyper-V 모듈 또는 diskpart)',
-      'Optimize-VHD -Path "<ext4.vhdx 경로>" -Mode Full',
+      '# 2) ext4.vhdx 압축 (Hyper-V 모듈 또는 diskpart)',
+      `Optimize-VHD -Path "${vhdWinPath}" -Mode Full`,
     ].join('\n');
     try {
       await navigator.clipboard.writeText(cmd);
@@ -216,8 +234,8 @@ export function StorageView() {
 {`# 1) Windows PowerShell(관리자)에서 WSL 종료
 wsl --shutdown
 # 2) ext4.vhdx 압축 (Hyper-V 모듈 사용 시)
-Optimize-VHD -Path "<ext4.vhdx 경로>" -Mode Full
-# (Hyper-V 미설치 시 diskpart: select vdisk file="..." -> attach vdisk readonly -> compact vdisk -> detach vdisk)`}
+Optimize-VHD -Path "${vhdWinPath}" -Mode Full
+# (Hyper-V 미설치 시 diskpart: select vdisk file="${vhdWinPath}" -> attach vdisk readonly -> compact vdisk -> detach vdisk)`}
               </pre>
               <div>
                 <button type="button" class="btn btn-secondary btn-sm" onClick={() => void copyVhdCommands()}>

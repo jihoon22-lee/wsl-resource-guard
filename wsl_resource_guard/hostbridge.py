@@ -15,7 +15,9 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
+import threading
 import time
 
 from . import atomic
@@ -227,10 +229,42 @@ def normalize(raw: dict) -> dict:
     }
 
 
+_AGENT_DIR_LOCK = threading.Lock()
+_AGENT_DIR_CACHE: tuple[float, Path | None] = (0.0, None)
+_AGENT_DIR_TTL_SECONDS = 60.0
+_AGENT_SNAP_LOCK = threading.Lock()
+_AGENT_SNAP_CACHE: tuple[str, int, int, str, dict] | None = None
+_DISTRO_LOCK = threading.Lock()
+_DISTRO_CACHE: tuple[int, str] | None = None
+
+
+def _invalidate_agent_dir_cache() -> None:
+    global _AGENT_DIR_CACHE, _AGENT_SNAP_CACHE
+    with _AGENT_DIR_LOCK:
+        _AGENT_DIR_CACHE = (0.0, None)
+    with _AGENT_SNAP_LOCK:
+        _AGENT_SNAP_CACHE = None
+
+
+def _version_tuple(raw: object) -> tuple[int, ...]:
+    if not isinstance(raw, str):
+        return ()
+    parts = []
+    for tok in raw.strip().split('.'):
+        num = ''.join(ch for ch in tok if ch.isdigit())
+        if not num:
+            break
+        parts.append(int(num))
+    return tuple(parts)
+
+
 def _interop_start_failed(completed: subprocess.CompletedProcess) -> bool:
-    # /init could not launch the Windows binary at all; seen intermittently.
-    return bool(completed.returncode and not completed.stdout
-                and completed.stderr.rstrip().endswith(b'Invalid argument'))
+    # /init could not launch the Windows binary or vsock relay timed out; seen intermittently.
+    stderr = (completed.stderr or b'').rstrip()
+    return bool(
+        completed.returncode and not completed.stdout
+        and (stderr.endswith(b'Invalid argument') or b'UtilAcceptVsock' in stderr)
+    )
 
 
 def _collect() -> dict:
@@ -281,12 +315,19 @@ def retry_interval(previous: dict, interval: float) -> float:
     return min(interval * 2 ** min(failures, 8), MAX_RETRY_SECONDS)
 
 
-def windows_agent_dir() -> Path | None:
-    """Locate the shared Windows companion agent directory if installed."""
+def windows_agent_dir(*, use_cache: bool = True) -> Path | None:
+    """Locate the shared Windows companion agent directory if installed (cached 60s to avoid 9p scans)."""
+    global _AGENT_DIR_CACHE
     override = os.environ.get('WRG_WINDOWS_AGENT_DIR', '').strip()
     if override:
         candidate = Path(override)
         return candidate if candidate.is_dir() else None
+    now_mono = time.monotonic()
+    if use_cache:
+        with _AGENT_DIR_LOCK:
+            cached_at, cached_path = _AGENT_DIR_CACHE
+            if cached_at > 0 and now_mono - cached_at < _AGENT_DIR_TTL_SECONDS:
+                return cached_path
     try:
         c_mount = windows_mounts().get('C')
     except (OSError, ValueError, IndexError):
@@ -294,6 +335,7 @@ def windows_agent_dir() -> Path | None:
     if not c_mount:
         return None
     users_dir = Path(c_mount) / 'Users'
+    found: Path | None = None
     try:
         if not users_dir.is_dir():
             return None
@@ -311,22 +353,47 @@ def windows_agent_dir() -> Path | None:
                 mtime = snap.stat().st_mtime
                 if best is None or mtime > best[0]:
                     best = (mtime, cand)
-        return best[1] if best is not None else fallback_dir
+        found = best[1] if best is not None else fallback_dir
     except OSError:
         return None
+    with _AGENT_DIR_LOCK:
+        _AGENT_DIR_CACHE = (now_mono, found)
+    return found
 
 
 def read_agent_snapshot(now: float, max_age: float = 120.0, *, distro: str = '') -> dict | None:
     """Read a fresh snapshot written by wrg-host-agent.exe; None if absent or stale."""
+    global _AGENT_SNAP_CACHE
     agent_dir = windows_agent_dir()
     if agent_dir is None:
         return None
     snap_path = agent_dir / 'host-snapshot.json'
+    want_distro = distro or _cached_distro_name()
+    try:
+        st = snap_path.stat()
+    except FileNotFoundError:
+        _invalidate_agent_dir_cache()
+        return None
+    except OSError:
+        return None
+    if st.st_size > MAX_OUTPUT_BYTES:
+        return None
+    cache_key = (str(snap_path), st.st_mtime_ns, st.st_size, want_distro)
+    with _AGENT_SNAP_LOCK:
+        cached = _AGENT_SNAP_CACHE
+    if cached is not None and cached[:4] == cache_key:
+        data_cached = cached[4]
+        if -30.0 <= now - float(data_cached['observed_at']) <= max_age:
+            return dict(data_cached)
+        return None
     try:
         raw_bytes = snap_path.read_bytes()
         if len(raw_bytes) > MAX_OUTPUT_BYTES:
             return None
         raw = json.loads(raw_bytes.decode('utf-8-sig'))
+    except FileNotFoundError:
+        _invalidate_agent_dir_cache()
+        return None
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(raw, dict) or raw.get('schema') != HOST_SCHEMA:
@@ -342,13 +409,62 @@ def read_agent_snapshot(now: float, max_age: float = 120.0, *, distro: str = '')
     mounts = windows_mounts()
     for volume in data['volumes']:
         volume['mounted'] = volume['id'][0] in mounts
-    data['distro'] = distro or current_distro_name()
+    data['distro'] = want_distro
     data['vhd_path'] = _existing_vhd_path(data, mounts)
     if isinstance(raw.get('gpu'), dict):
         data['gpu'] = raw['gpu']
     data['source'] = 'windows-agent'
+    data['agent_version'] = _text(raw.get('agent_version'), 24)
     data['observed_at'] = float(observed)
+    with _AGENT_SNAP_LOCK:
+        _AGENT_SNAP_CACHE = (*cache_key, dict(data))
     return data
+
+
+def _enqueue_agent_toast_unbounded(title: str, body: str, app_id: str, now: float) -> bool:
+    """Queue a toast for wrg-host-agent.exe (>= 0.5.0) to deliver natively without WSL interop."""
+    agent_dir = windows_agent_dir()
+    if agent_dir is None:
+        return False
+    snap_path = agent_dir / 'host-snapshot.json'
+    try:
+        raw = json.loads(snap_path.read_bytes().decode('utf-8-sig'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(raw, dict) or raw.get('schema') != HOST_SCHEMA:
+        return False
+    observed = raw.get('observed_at')
+    if type(observed) not in (int, float) or not (-30.0 <= now - float(observed) <= 120.0):
+        return False
+    if _version_tuple(raw.get('agent_version')) < (0, 5, 0):
+        return False
+    queue_dir = agent_dir / 'toast-queue'
+    payload = {
+        'schema': 1,
+        'created_at': float(now),
+        'title': str(title)[:120],
+        'body': str(body)[:800],
+        'app_id': str(app_id)[:160],
+    }
+    filename = f'{int(now * 1000)}-{secrets.token_hex(4)}.json'
+    try:
+        atomic.write_json(queue_dir / filename, payload, mode=0o644, compact=True, trailing_newline=True, durable=False)
+        return True
+    except OSError:
+        return False
+
+
+def enqueue_agent_toast(title: str, body: str, app_id: str = '', now: float | None = None) -> bool:
+    """Enqueue a native Windows toast via the companion agent inside a bounded probe."""
+    current = time.time() if now is None else now
+    try:
+        return bool(bounded_probe(
+            'wsl-toast-queue',
+            lambda: _enqueue_agent_toast_unbounded(title, body, app_id, current),
+            timeout=3.0,
+        ))
+    except (ProbeBusy, ProbeTimeout, OSError):
+        return False
 
 
 def _write_heartbeat_unbounded(timestamp: float, severity: str, interval_seconds: int, distro: str = '') -> bool:
@@ -358,7 +474,7 @@ def _write_heartbeat_unbounded(timestamp: float, severity: str, interval_seconds
     payload = {
         'schema': 1,
         'timestamp': float(timestamp),
-        'distro': distro or current_distro_name(),
+        'distro': distro or _cached_distro_name(),
         'severity': str(severity),
         'interval_seconds': int(interval_seconds),
     }
@@ -440,6 +556,19 @@ def read_host_snapshot(previous: dict | None = None, interval: float = 60, force
         if key in previous:
             snapshot[key] = previous[key]
     return snapshot
+
+
+def _cached_distro_name() -> str:
+    global _DISTRO_CACHE
+    fn_id = id(current_distro_name)
+    with _DISTRO_LOCK:
+        if _DISTRO_CACHE is not None and _DISTRO_CACHE[0] == fn_id:
+            return _DISTRO_CACHE[1]
+    result = current_distro_name()
+    if result:
+        with _DISTRO_LOCK:
+            _DISTRO_CACHE = (fn_id, result)
+    return result
 
 
 def current_distro_name() -> str:

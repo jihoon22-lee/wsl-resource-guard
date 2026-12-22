@@ -21,8 +21,23 @@ AGENT_NAMES = {
     "codex-code-mode": "codex",
     "devin": "devin",
     "gemini": "gemini",
+    "omp": "pi",
     "opencode": "opencode",
+    "pi": "pi",
 }
+
+_WRG_MCP_RE = re.compile(r"(?:^|[\s/])wrg\s+(?:stop-)?mcp(?:\s|$)")
+_MCP_WORD_RE = re.compile(r"(^|[ /@_-])mcp($|[ /@_.-])")
+_AIDER_RE = re.compile(r"(^|[/ ])aider($|[ /])")
+_MCP_MARKERS = (
+    "@modelcontextprotocol/",
+    "@playwright/mcp",
+    "chrome-devtools-mcp",
+    "playwright-mcp",
+    "mcp-server",
+    "server-mcp",
+)
+PI_PROGRAMS = frozenset({"omp", "pi"})
 
 
 @dataclass(slots=True)
@@ -45,19 +60,11 @@ class ProcessInfo:
     @property
     def is_mcp(self) -> bool:
         text = f"{self.name} {self.command}".lower()
-        if "wsl_resource_guard" in text or re.search(r"(?:^|/)wrg\s+(?:stop-)?mcp(?:\s|$)", text):
+        if "wsl_resource_guard" in text or _WRG_MCP_RE.search(text):
             return False
-        markers = (
-            "@modelcontextprotocol/",
-            "@playwright/mcp",
-            "chrome-devtools-mcp",
-            "playwright-mcp",
-            "mcp-server",
-            "server-mcp",
-        )
-        if any(marker in text for marker in markers):
+        if any(marker in text for marker in _MCP_MARKERS):
             return True
-        return bool(re.search(r"(^|[ /@_-])mcp($|[ /@_.-])", text))
+        return bool(_MCP_WORD_RE.search(text))
 
 
 @dataclass(slots=True)
@@ -153,8 +160,10 @@ def detect_provider(process: ProcessInfo) -> str | None:
     command = process.command.lower()
     if "@google/gemini-cli" in command:
         return "gemini"
-    if re.search(r"(^|[/ ])aider($|[ /])", command):
+    if _AIDER_RE.search(command):
         return "aider"
+    if "@mariozechner/pi-coding-agent" in command or _launches_program(command, PI_PROGRAMS):
+        return "pi"
     persistent = _persistent_provider(name, command)
     if persistent:
         return persistent
@@ -220,14 +229,36 @@ def _launches_program(command: str, programs: frozenset[str]) -> bool:
     return script is not None and os.path.basename(script).split(".", 1)[0] in programs
 
 
+def _read_proc_bytes(path: str, limit: int = 16384) -> bytes | None:
+    """Fast raw read for /proc virtual files without Python TextIOWrapper overhead."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        chunk = os.read(fd, limit)
+        if len(chunk) < limit:
+            return chunk
+        chunks = [chunk]
+        remaining = limit - len(chunk)
+        while remaining > 0:
+            part = os.read(fd, remaining)
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: int | None = None) -> ProcessInfo | None:
     base = f"/proc/{pid}"
-    try:
-        with open(f"{base}/stat", "r", encoding="utf-8") as fh:
-            stat_text = fh.read()
-        with open(f"{base}/status", "r", encoding="utf-8") as fh:
-            status_text = fh.read()
-    except (OSError, UnicodeDecodeError):
+    stat_raw = _read_proc_bytes(f"{base}/stat", 4096)
+    status_raw = _read_proc_bytes(f"{base}/status", 8192)
+    if not stat_raw or not status_raw:
         return None
 
     uid = -1
@@ -236,40 +267,45 @@ def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: in
     swap = 0
     name = "?"
     state = "?"
-    for line in status_text.splitlines():
-        if line.startswith("Name:"):
-            name = line[5:].strip()
-        elif line.startswith("State:"):
-            parts = line[6:].split()
-            state = parts[0] if parts else "?"
-        elif line.startswith("Uid:"):
+    for line in status_raw.split(b"\n"):
+        if not line:
+            continue
+        first = line[0]
+        if first == 78 and line.startswith(b"Name:"):  # 'N'
+            name = line[5:].strip().decode("utf-8", errors="replace")
+        elif first == 83 and line.startswith(b"State:"):  # 'S'
+            parts = line[6:].split(None, 1)
+            state = parts[0].decode("ascii", errors="replace") if parts else "?"
+        elif first == 85 and line.startswith(b"Uid:"):  # 'U'
             try:
-                uid = int(line[4:].split()[0])
+                uid = int(line[4:].split(None, 1)[0])
             except (ValueError, IndexError):
                 return None
             if expected_uid is not None and uid != expected_uid:
                 return None
-        elif line.startswith("PPid:"):
+        elif first == 80 and line.startswith(b"PPid:"):  # 'P'
             try:
-                ppid = int(line[5:].split()[0])
+                ppid = int(line[5:].split(None, 1)[0])
             except (ValueError, IndexError):
                 return None
-        elif line.startswith("VmRSS:"):
-            try:
-                rss = int(line[6:].split()[0])
-            except (ValueError, IndexError):
-                return None
-        elif line.startswith("VmSwap:"):
-            try:
-                swap = int(line[7:].split()[0])
-            except (ValueError, IndexError):
-                return None
+        elif first == 86:  # 'V'
+            if line.startswith(b"VmRSS:"):
+                try:
+                    rss = int(line[6:].split(None, 1)[0])
+                except (ValueError, IndexError):
+                    return None
+            elif line.startswith(b"VmSwap:"):
+                try:
+                    swap = int(line[7:].split(None, 1)[0])
+                except (ValueError, IndexError):
+                    return None
+                break
 
     if expected_uid is not None and uid != expected_uid:
         return None
 
-    closing = stat_text.rfind(")")
-    fields = stat_text[closing + 2 :].split() if closing >= 0 else []
+    closing = stat_raw.rfind(b")")
+    fields = stat_raw[closing + 2 :].split() if closing >= 0 else []
     try:
         start_ticks = int(fields[19])
     except (ValueError, IndexError):
@@ -280,28 +316,29 @@ def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: in
     except (ValueError, IndexError):
         cpu_jiffies = 0
 
-    try:
-        with open(f"{base}/cmdline", "rb") as fh:
-            raw_command = fh.read()
+    raw_command = _read_proc_bytes(f"{base}/cmdline", 16384)
+    if raw_command:
         command = raw_command.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
-        argv = tuple(arg.decode('utf-8', errors='replace') for arg in raw_command.rstrip(b'\0').split(b'\0'))
-    except OSError:
+        argv = tuple(arg.decode("utf-8", errors="replace") for arg in raw_command.rstrip(b"\0").split(b"\0"))
+    else:
         command = ""
         argv = ()
     try:
         cwd = os.readlink(f"{base}/cwd")
     except OSError:
         cwd = ""
-    try:
-        cgroup = ""
-        with open(f"{base}/cgroup", "r", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.rstrip("\n").split(":", 2)
-                if len(parts) == 3 and parts[0] == "0":
-                    cgroup = parts[2]
+    cgroup_raw = _read_proc_bytes(f"{base}/cgroup", 4096)
+    cgroup = ""
+    if cgroup_raw:
+        for cline in cgroup_raw.split(b"\n"):
+            if cline.startswith(b"0::"):
+                cgroup = cline[3:].decode("utf-8", errors="replace")
+                break
+            if cline.startswith(b"0:"):
+                cparts = cline.split(b":", 2)
+                if len(cparts) == 3:
+                    cgroup = cparts[2].decode("utf-8", errors="replace")
                     break
-    except OSError:
-        cgroup = ""
 
     if process_start_ticks(pid) != start_ticks:
         return None
@@ -349,13 +386,11 @@ def scan_processes(uid: int | None = None) -> dict[int, ProcessInfo]:
 
 def process_start_ticks(pid: int) -> int | None:
     """Kernel start-time token for pid; a reused pid yields a different value."""
-    try:
-        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
-            stat_text = fh.read()
-    except OSError:
+    stat_raw = _read_proc_bytes(f"/proc/{pid}/stat", 4096)
+    if not stat_raw:
         return None
-    closing = stat_text.rfind(")")
-    fields = stat_text[closing + 2 :].split() if closing >= 0 else []
+    closing = stat_raw.rfind(b")")
+    fields = stat_raw[closing + 2 :].split() if closing >= 0 else []
     try:
         return int(fields[19])
     except (ValueError, IndexError):
@@ -501,12 +536,12 @@ def _ancestor_chain(pid: int, processes: dict[int, ProcessInfo]) -> Iterable[int
 
 
 def _session_roots(processes: dict[int, ProcessInfo]) -> dict[int, str]:
+    detected = {pid: detect_provider(proc) for pid, proc in processes.items()}
     roots: dict[int, str] = {}
-    for pid, process in processes.items():
-        provider = detect_provider(process)
+    for pid, provider in detected.items():
         if not provider:
             continue
-        if any(detect_provider(processes[ancestor]) for ancestor in _ancestor_chain(pid, processes)):
+        if any(detected.get(ancestor) for ancestor in _ancestor_chain(pid, processes)):
             continue
         roots[pid] = provider
     return roots
@@ -530,19 +565,19 @@ def _root_assignments(processes: dict[int, ProcessInfo], roots: dict[int, str]) 
     return assignments
 
 
-def project_for_cwd(cwd: str, project_roots: list[str]) -> str | None:
+def project_for_cwd(cwd: str, project_roots: list[str] | list[Path]) -> str | None:
     if not cwd:
         return None
-    path = Path(cwd)
+    norm_cwd = cwd.rstrip("/") if len(cwd) > 1 else cwd
     for raw_root in project_roots:
-        root = Path(raw_root).expanduser()
-        try:
-            relative = path.relative_to(root)
-        except ValueError:
-            continue
-        if not relative.parts:
+        root_str = str(raw_root) if isinstance(raw_root, Path) else os.path.expanduser(raw_root)
+        root_norm = root_str.rstrip("/") if len(root_str) > 1 else root_str
+        if norm_cwd == root_norm:
             return "(workspace)"
-        return relative.parts[0]
+        prefix = "/" if root_norm == "/" else root_norm + "/"
+        if norm_cwd.startswith(prefix):
+            rest = norm_cwd[len(prefix):]
+            return rest.split("/", 1)[0] if rest else "(workspace)"
     return None
 
 
@@ -550,7 +585,7 @@ def _project_for_process(
     process: ProcessInfo,
     root_pid: int,
     processes: dict[int, ProcessInfo],
-    project_roots: list[str],
+    project_roots: list[str] | list[Path],
 ) -> str:
     direct = project_for_cwd(process.cwd, project_roots)
     if direct:
@@ -649,6 +684,7 @@ def apply_cpu_rates(
 
 def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessSnapshot:
     processes = scan_processes(uid)
+    expanded_roots = [Path(raw).expanduser() for raw in project_roots]
     roots = _session_roots(processes)
     assignments = _root_assignments(processes, roots)
     grouped: dict[tuple[int, str], ProjectUsage] = {}
@@ -656,7 +692,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
     for pid, root_pid in assignments.items():
         process = processes[pid]
         provider = roots[root_pid]
-        project = _project_for_process(process, root_pid, processes, project_roots)
+        project = _project_for_process(process, root_pid, processes, expanded_roots)
         key = (root_pid, project)
         usage = grouped.setdefault(key, ProjectUsage(root_pid=root_pid, provider=provider, project=project))
         usage.rss_kib += process.rss_kib
@@ -681,7 +717,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
                 root_pid=root_pid,
                 provider=provider,
                 root_name=root.name,
-                project=project_for_cwd(root.cwd, project_roots) or "(host)",
+                project=project_for_cwd(root.cwd, expanded_roots) or "(host)",
                 age_seconds=root.age_seconds,
                 youngest_process_age_seconds=min(member_ages, default=root.age_seconds),
                 rss_kib=sum(item.rss_kib for item in projects),
@@ -698,7 +734,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
         )
     sessions.sort(key=lambda item: item.rss_kib, reverse=True)
     project_usage = sorted(grouped.values(), key=lambda item: item.rss_kib, reverse=True)
-    mcp_groups = _build_mcp_groups(processes, assignments, roots, project_roots)
+    mcp_groups = _build_mcp_groups(processes, assignments, roots, expanded_roots)
     return ProcessSnapshot(
         processes=processes,
         sessions=sessions,

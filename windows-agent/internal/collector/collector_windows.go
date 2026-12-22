@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -20,8 +21,10 @@ var (
 	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
 	psapi                        = syscall.NewLazyDLL("psapi.dll")
 	advapi32                     = syscall.NewLazyDLL("advapi32.dll")
+	ntdll                        = syscall.NewLazyDLL("ntdll.dll")
 	procGlobalMemoryStatusEx     = kernel32.NewProc("GlobalMemoryStatusEx")
 	procGetTickCount64           = kernel32.NewProc("GetTickCount64")
+	procGetSystemInfo            = kernel32.NewProc("GetSystemInfo")
 	procGetLogicalDrives         = kernel32.NewProc("GetLogicalDrives")
 	procGetDriveTypeW            = kernel32.NewProc("GetDriveTypeW")
 	procGetDiskFreeSpaceExW      = kernel32.NewProc("GetDiskFreeSpaceExW")
@@ -34,6 +37,7 @@ var (
 	procRegEnumKeyExW            = advapi32.NewProc("RegEnumKeyExW")
 	procRegQueryValueExW         = advapi32.NewProc("RegQueryValueExW")
 	procRegCloseKey              = advapi32.NewProc("RegCloseKey")
+	procNtQuerySystemInformation = ntdll.NewProc("NtQuerySystemInformation")
 )
 
 const (
@@ -48,6 +52,9 @@ const (
 	keyRead                        = 0x20019
 	regSZ                          = 1
 	regExpandSZ                    = 2
+	systemProcessInformation       = 5
+	systemPagefileInformation      = 18
+	statusInfoLengthMismatch       = 0xC0000004
 )
 
 type memoryStatusEx struct {
@@ -60,6 +67,69 @@ type memoryStatusEx struct {
 	TotalVirtual         uint64
 	AvailVirtual         uint64
 	AvailExtendedVirtual uint64
+}
+
+type systemInfo struct {
+	ProcessorArchitecture     uint16
+	Reserved                  uint16
+	PageSize                  uint32
+	MinimumApplicationAddress uintptr
+	MaximumApplicationAddress uintptr
+	ActiveProcessorMask       uintptr
+	NumberOfProcessors        uint32
+	ProcessorType             uint32
+	AllocationGranularity     uint32
+	ProcessorLevel            uint16
+	ProcessorRevision         uint16
+}
+
+type unicodeString struct {
+	Length        uint16
+	MaximumLength uint16
+	_             uint32
+	Buffer        *uint16
+}
+
+// Win64 SYSTEM_PROCESS_INFORMATION header (0xD0 = 208 bytes).
+type systemProcessInfo struct {
+	NextEntryOffset              uint32
+	NumberOfThreads              uint32
+	WorkingSetPrivateSize        int64
+	HardFaultCount               uint32
+	NumberOfThreadsHighWatermark uint32
+	CycleTime                    uint64
+	CreateTime                   int64
+	UserTime                     int64
+	KernelTime                   int64
+	ImageName                    unicodeString
+	BasePriority                 int32
+	_                            uint32
+	UniqueProcessID              uintptr
+	InheritedFromUniqueProcessID uintptr
+	HandleCount                  uint32
+	SessionID                    uint32
+	UniqueProcessKey             uintptr
+	PeakVirtualSize              uintptr
+	VirtualSize                  uintptr
+	PageFaultCount               uint32
+	_                            uint32
+	PeakWorkingSetSize           uintptr
+	WorkingSetSize               uintptr
+	QuotaPeakPagedPoolUsage      uintptr
+	QuotaPagedPoolUsage          uintptr
+	QuotaPeakNonPagedPoolUsage   uintptr
+	QuotaNonPagedPoolUsage       uintptr
+	PagefileUsage                uintptr
+	PeakPagefileUsage            uintptr
+	PrivatePageCount             uintptr
+}
+
+type systemPagefileInfo struct {
+	NextEntryOffset uint32
+	TotalSize       uint32
+	TotalInUse      uint32
+	PeakUsage       uint32
+	PageFileName    unicodeString
 }
 
 type processEntry32W struct {
@@ -94,6 +164,8 @@ type CachedSlow struct {
 	WSLList string
 	Lxss    []snapshot.LxssEntry
 	OSBuild string
+	GPUAt   time.Time
+	GPU     *snapshot.GPUSnapshot
 }
 
 func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
@@ -136,7 +208,10 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 			Committed:   snapshot.U64Ptr(committed),
 			CommitLimit: snapshot.U64Ptr(ms.TotalPageFile),
 		}
-		if ms.TotalPageFile > ms.TotalPhys {
+		// Prefer exact kernel pagefile metrics (including PeakMB); fall back to GlobalMemoryStatusEx estimate.
+		if pf, ok := collectPagefileNT(); ok && len(pf) > 0 {
+			p.Pagefile = pf
+		} else if ms.TotalPageFile > ms.TotalPhys {
 			allocMB := (ms.TotalPageFile - ms.TotalPhys) / (1024 * 1024)
 			var usedMB uint64
 			physUsed := uint64(0)
@@ -188,11 +263,17 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 		}
 	}
 
-	// 3. Processes (vmmem* + Top 8 by WorkingSet) via Toolhelp32 + GetProcessMemoryInfo
-	p.Vmmem, p.Top = collectProcesses()
+	// 3. Processes (vmmem* + Top 8 by WorkingSet).
+	// Uses NtQuerySystemInformation(SystemProcessInformation) so SYSTEM/PPL processes
+	// like vmmemWSL are observed without OpenProcess ACCESS_DENIED; falls back to Toolhelp32.
+	if vmmems, top, ok := collectProcessesNT(); ok {
+		p.Vmmem, p.Top = vmmems, top
+	} else {
+		p.Vmmem, p.Top = collectProcessesToolhelp()
+	}
 
-	// 4. Slow metadata (wsl.exe -l -v, Lxss registry, Windows build) cached for 60s
-	if slow == nil || time.Since(slow.At) >= 60*time.Second {
+	// 4. Slow metadata (wsl.exe -l -v, Lxss registry, Windows build, GPU) cached for 60s.
+	if slow == nil || slow.At.IsZero() || time.Since(slow.At) >= 60*time.Second {
 		list := runWSLList(ctx)
 		lxss := readLxssRegistry()
 		build := readWindowsBuild()
@@ -215,12 +296,168 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 		}
 	}
 
-	// 5. Optional NVIDIA GPU
-	p.GPU = CollectGPU(ctx)
+	// 5. Optional NVIDIA GPU (cached for 60s to avoid spawning nvidia-smi.exe every 15s).
+	if slow == nil || slow.GPUAt.IsZero() || time.Since(slow.GPUAt) >= 60*time.Second {
+		gpu := CollectGPU(ctx)
+		if slow != nil {
+			slow.GPUAt = now
+			slow.GPU = gpu
+		}
+		p.GPU = gpu
+	} else {
+		p.GPU = slow.GPU
+	}
 	return p, nil
 }
 
-func collectProcesses() ([]snapshot.VmmemProc, []snapshot.TopProc) {
+func trimExeSuffix(name string) string {
+	if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
+		return name[:len(name)-4]
+	}
+	return name
+}
+
+func systemPageSize() uint64 {
+	var si systemInfo
+	procGetSystemInfo.Call(uintptr(unsafe.Pointer(&si)))
+	if si.PageSize > 0 {
+		return uint64(si.PageSize)
+	}
+	return 4096
+}
+
+func querySystemInfo(class uint32, initialSize int, maxSize int) ([]byte, bool) {
+	size := uint32(initialSize)
+	for attempt := 0; attempt < 6; attempt++ {
+		if int(size) > maxSize {
+			return nil, false
+		}
+		buf := make([]byte, size)
+		var retLen uint32
+		status, _, _ := procNtQuerySystemInformation.Call(
+			uintptr(class),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(size),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		if status == 0 {
+			if retLen > 0 && retLen <= size {
+				return buf[:retLen], true
+			}
+			return buf, true
+		}
+		if uint32(status) != statusInfoLengthMismatch {
+			return nil, false
+		}
+		if retLen > size {
+			size = retLen + 65536
+		} else {
+			size *= 2
+		}
+	}
+	return nil, false
+}
+
+func collectPagefileNT() ([]snapshot.PagefileInfo, bool) {
+	buf, ok := querySystemInfo(systemPagefileInformation, 4096, 1024*1024)
+	if !ok || len(buf) < int(unsafe.Sizeof(systemPagefileInfo{})) {
+		return nil, false
+	}
+	pageSize := systemPageSize()
+	var rows []snapshot.PagefileInfo
+	offset := 0
+	hdrSize := int(unsafe.Sizeof(systemPagefileInfo{}))
+	for offset+hdrSize <= len(buf) {
+		info := (*systemPagefileInfo)(unsafe.Pointer(&buf[offset]))
+		allocMB := uint64(info.TotalSize) * pageSize / (1024 * 1024)
+		usedMB := uint64(info.TotalInUse) * pageSize / (1024 * 1024)
+		peakMB := uint64(info.PeakUsage) * pageSize / (1024 * 1024)
+		if allocMB > 0 {
+			rows = append(rows, snapshot.PagefileInfo{
+				AllocatedMB: snapshot.U64Ptr(allocMB),
+				UsedMB:      snapshot.U64Ptr(usedMB),
+				PeakMB:      snapshot.U64Ptr(peakMB),
+			})
+		}
+		if info.NextEntryOffset == 0 {
+			break
+		}
+		next := offset + int(info.NextEntryOffset)
+		if next <= offset || next > len(buf) {
+			break
+		}
+		offset = next
+	}
+	runtime.KeepAlive(buf)
+	return rows, len(rows) > 0
+}
+
+func collectProcessesNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
+	// Only valid on 64-bit Windows where SYSTEM_PROCESS_INFORMATION matches Win64 layout.
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		return nil, nil, false
+	}
+	buf, ok := querySystemInfo(systemProcessInformation, 512*1024, 64*1024*1024)
+	if !ok || len(buf) < int(unsafe.Sizeof(systemProcessInfo{})) {
+		return nil, nil, false
+	}
+	type procMem struct {
+		name string
+		ws   uint64
+	}
+	var vmmems []snapshot.VmmemProc
+	var all []procMem
+	hdrSize := int(unsafe.Sizeof(systemProcessInfo{}))
+	bufStart := uintptr(unsafe.Pointer(&buf[0]))
+	bufEnd := bufStart + uintptr(len(buf))
+	offset := 0
+	for offset+hdrSize <= len(buf) {
+		spi := (*systemProcessInfo)(unsafe.Pointer(&buf[offset]))
+		if spi.UniqueProcessID > 0 && spi.ImageName.Buffer != nil && spi.ImageName.Length >= 2 && spi.ImageName.Length <= 1024 {
+			namePtr := uintptr(unsafe.Pointer(spi.ImageName.Buffer))
+			if namePtr >= bufStart && namePtr+uintptr(spi.ImageName.Length) <= bufEnd {
+				u16 := unsafe.Slice(spi.ImageName.Buffer, int(spi.ImageName.Length/2))
+				name := trimExeSuffix(syscall.UTF16ToString(u16))
+				if name != "" {
+					ws := uint64(spi.WorkingSetSize)
+					priv := uint64(spi.PrivatePageCount)
+					if strings.HasPrefix(strings.ToLower(name), "vmmem") {
+						vmmems = append(vmmems, snapshot.VmmemProc{
+							Name:    name,
+							WS:      snapshot.U64Ptr(ws),
+							Private: snapshot.U64Ptr(priv),
+						})
+					}
+					all = append(all, procMem{name: name, ws: ws})
+				}
+			}
+		}
+		if spi.NextEntryOffset == 0 {
+			break
+		}
+		next := offset + int(spi.NextEntryOffset)
+		if next <= offset || next > len(buf) {
+			break
+		}
+		offset = next
+	}
+	runtime.KeepAlive(buf)
+	if len(all) == 0 {
+		return nil, nil, false
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ws > all[j].ws })
+	limit := 8
+	if len(all) < limit {
+		limit = len(all)
+	}
+	top := make([]snapshot.TopProc, 0, limit)
+	for i := 0; i < limit; i++ {
+		top = append(top, snapshot.TopProc{Name: all[i].name, WS: snapshot.U64Ptr(all[i].ws)})
+	}
+	return vmmems, top, true
+}
+
+func collectProcessesToolhelp() ([]snapshot.VmmemProc, []snapshot.TopProc) {
 	snapHandle, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
 	if snapHandle == 0 || snapHandle == ^uintptr(0) {
 		return nil, nil
@@ -242,7 +479,7 @@ func collectProcesses() ([]snapshot.VmmemProc, []snapshot.TopProc) {
 	var all []procMem
 
 	for {
-		name := strings.TrimSuffix(syscall.UTF16ToString(entry.ExeFile[:]), ".exe")
+		name := trimExeSuffix(syscall.UTF16ToString(entry.ExeFile[:]))
 		if entry.ProcessID > 0 {
 			if ws, priv, ok := readProcMem(entry.ProcessID); ok {
 				if strings.HasPrefix(strings.ToLower(name), "vmmem") {

@@ -204,9 +204,18 @@ export function ServicesView() {
       ? [memPoints[0].timestamp, memPoints[memPoints.length - 1].timestamp]
       : [Date.now() / 1000 - 3600, Date.now() / 1000];
 
-  const trackedIds = Array.from(
-    new Set(memPoints.flatMap((pt) => Object.keys(pt.services || {})))
-  ).slice(0, 6);
+  const peakById = new Map<string, number>();
+  for (const pt of memPoints) {
+    for (const [sid, bytes] of Object.entries(pt.services || {})) {
+      if (typeof bytes === 'number' && bytes > (peakById.get(sid) ?? -1)) {
+        peakById.set(sid, bytes);
+      }
+    }
+  }
+  const trackedIds = Array.from(peakById.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([sid]) => sid);
   const nameById = new Map(svcs.map((s) => [s.id, s.name]));
   const memSeries: SeriesDef[] = trackedIds.map((sid, idx) => ({
     id: sid,

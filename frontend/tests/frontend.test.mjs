@@ -211,3 +211,66 @@ test('contract: backend support_bundle schema is valid and redacted', () => {
   assert.equal(bundle.redacted, true);
   assert.ok(typeof bundle.version === 'string' && bundle.version.length > 0);
 });
+
+test('contract: backend settings_info exposes v0.5 channels, quiet_mode, and interval_seconds', () => {
+  const info = runPythonJson(`
+import json, tempfile
+from pathlib import Path
+from wsl_resource_guard.owner_worker import OwnerData
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / '.local/state/wsl-resource-guard').mkdir(parents=True)
+    (root / '.config/wsl-resource-guard').mkdir(parents=True)
+    print(json.dumps(OwnerData(root).settings_info()))
+`);
+  assert.equal(typeof info.interval_seconds, 'number');
+  const byKey = Object.fromEntries(info.rules.map((r) => [r.key, r]));
+  assert.equal(byKey.alert_routing_warning.kind, 'channels');
+  assert.equal(byKey.alert_routing_warning.editable, true);
+  assert.equal(byKey.email_quiet_mode.kind, 'quiet_mode');
+  assert.equal(byKey.email_quiet_mode.editable, true);
+  assert.equal(byKey.email_daily_limit.editable, true);
+  assert.equal(byKey.gmail_enabled.editable, false);
+});
+
+test('contract: backend simulate_alert_policy matches frontend SimulationResult shape', () => {
+  const sim = runPythonJson(`
+import json, tempfile, time
+from pathlib import Path
+from wsl_resource_guard.config import Settings
+from wsl_resource_guard.simulator import simulate_alert_policy
+with tempfile.TemporaryDirectory() as td:
+    s = Settings(state_dir=td)
+    print(json.dumps(simulate_alert_policy(Path(td), s, {'email_daily_limit': 5}, days=7, now=time.time())))
+`);
+  assert.equal(sim.days, 7);
+  assert.equal(typeof sim.sample_count, 'number');
+  assert.equal(sim.applied_changes.email_daily_limit, 5);
+  assert.equal(typeof sim.current.estimated_emails, 'number');
+  assert.equal(typeof sim.proposed.estimated_emails, 'number');
+  assert.equal(typeof sim.reduction_percent, 'number');
+});
+
+test('contract: backend diagnose_memory_correlation emits MemoryDiagnosis payload', () => {
+  const diag = runPythonJson(`
+import json
+from wsl_resource_guard.config import Settings
+from wsl_resource_guard.daemon import diagnose_memory_correlation
+from wsl_resource_guard.metrics import SystemMetrics
+m = SystemMetrics(
+    timestamp=1700000000.0, mem_total_kib=20*1024*1024, mem_available_kib=12*1024*1024,
+    swap_total_kib=8*1024*1024, swap_free_kib=8*1024*1024,
+    psi_some_avg60=0.0, psi_full_avg60=0.0, pswpout_pages=0, oom_kills=0,
+    vmmem_bytes=16*2**30,
+    host={'schema': 1, 'status': 'ok', 'observed_at': 1700000000.0, 'memory': {
+        'available_bytes': int(1.2*2**30), 'total_bytes': 32*2**30,
+        'commit_used_bytes': 24*2**30, 'commit_limit_bytes': 40*2**30,
+    }},
+)
+print(json.dumps(diagnose_memory_correlation(m, Settings())))
+`);
+  assert.equal(diag.kind, 'wsl_cache_starvation');
+  assert.ok(typeof diag.title === 'string' && diag.title.length > 0);
+  assert.ok(typeof diag.detail === 'string' && diag.detail.length > 0);
+  assert.ok(typeof diag.hint === 'string' && diag.hint.length > 0);
+});

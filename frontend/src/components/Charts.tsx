@@ -122,8 +122,8 @@ export function TimeSeriesChart({
 
   const fmt = formatVal || ((v: number) => `${v.toFixed(v >= 10 ? 1 : 2)}${unit ? ' ' + unit : ''}`);
 
-  // Compute Y maximum with 15% headroom (fixes audit bug #9 so top line never hugs border).
-  let rawMax = minY + 0.001;
+  // Compute Y maximum with 15% headroom; avoid letting far-above thresholds squash low curves flat.
+  let dataMax = minY + 0.001;
   if (stacked && series.length > 0) {
     const sums = new Map<number, number>();
     for (const s of series) {
@@ -135,26 +135,29 @@ export function TimeSeriesChart({
       }
     }
     for (const v of sums.values()) {
-      if (v > rawMax) rawMax = v;
+      if (v > dataMax) dataMax = v;
     }
   } else {
     for (const s of series) {
       for (const p of s.points) {
         if (p.ts < tMin || p.ts > tMax) continue;
-        if (p.value != null && Number.isFinite(p.value) && p.value > rawMax) {
-          rawMax = p.value;
+        if (p.value != null && Number.isFinite(p.value) && p.value > dataMax) {
+          dataMax = p.value;
         }
       }
     }
   }
+  let rawMax = dataMax;
+  const nearLimit = Math.max(dataMax * 2.5, minY + 1);
   for (const th of thresholds) {
-    if (Number.isFinite(th.value) && th.value > rawMax) {
+    if (Number.isFinite(th.value) && th.value > rawMax && th.value <= nearLimit) {
       rawMax = th.value;
     }
   }
   const yMin = minY;
   const yMax = Math.max(yMin + 0.1, rawMax * 1.15);
   const ySpan = Math.max(0.001, yMax - yMin);
+  const offscreenThresholds = thresholds.filter((th) => Number.isFinite(th.value) && th.value > yMax);
 
   const xOf = (ts: number) => padL + ((ts - tMin) / tSpan) * plotW;
   const yOf = (v: number) => padT + plotH - ((v - yMin) / ySpan) * plotH;
@@ -340,6 +343,11 @@ export function TimeSeriesChart({
                 <span class="chart-legend-item" key={s.id}>
                   <span class={`legend-dot ${s.colorClass}`} />
                   {s.label}
+                </span>
+              ))}
+              {offscreenThresholds.map((th) => (
+                <span class={`chart-threshold-offscreen threshold-${th.tone} mono`} key={`off-${th.label}`}>
+                  ↑ {th.label}
                 </span>
               ))}
             </span>

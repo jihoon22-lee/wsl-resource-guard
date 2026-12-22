@@ -220,8 +220,12 @@ class _StreamHub:
 
     def unsubscribe(self, q: asyncio.Queue[tuple[str, str]]) -> None:
         self._subs.pop(q, None)
-        if not self._subs and self._task is not None and not self._task.done():
-            self._task.cancel()
+        if not self._subs:
+            if self._task is not None and not self._task.done():
+                self._task.cancel()
+            # Drop cached snapshots once no tab listens so reconnects hours later never push stale state.
+            self._last_summary = None
+            self._last_metrics = None
 
     def _broadcast(self, event: str, payload: str, *, metrics_only: bool = False) -> None:
         for q, wants_metrics in list(self._subs.items()):
@@ -517,6 +521,22 @@ class _DashboardRoutes:
             payload['disk_thresholds'] = disk_thresholds
         return JSONResponse(await self.call_control(payload))
 
+    async def settings_simulate(self, request: Request) -> Response:
+        body = await _read_json_body(request)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='시뮬레이션 요청 형식이 올바르지 않습니다.')
+        changes = body.get('changes', {})
+        days = body.get('days', 14)
+        if not isinstance(changes, dict):
+            raise HTTPException(status_code=400, detail='changes는 객체여야 합니다.')
+        if type(days) is not int or not 1 <= days <= 90:
+            raise HTTPException(status_code=400, detail='days는 1~90 사이의 정수여야 합니다.')
+        return JSONResponse(await self.call_control({
+            'op': 'simulate', 'changes': changes, 'days': days,
+        }))
+
     async def disks(self, request: Request) -> Response:
         return JSONResponse(await self.call_control({'op': 'disks', 'force': request.query_params.get('force') == '1'}))
 
@@ -717,14 +737,31 @@ class _DashboardRoutes:
                 text = data.get('text', '') if isinstance(data, dict) else ''
                 fetched = float((data.get('fetched_at') if isinstance(data, dict) else None) or time.time())
                 last_ts = max(last_ts, fetched)
+                incoming = [line for line in text.splitlines() if line] if text else []
                 new_lines: list[str] = []
-                if text:
-                    recent_set = set(recent_lines)
-                    for line in text.splitlines():
-                        if line and line not in recent_set:
-                            new_lines.append(line)
-                            recent_lines.append(line)
-                            recent_set.add(line)
+                if incoming:
+                    tail = list(recent_lines)
+                    # Suffix-prefix overlap matching removes the 1s poll overlap while preserving legitimate repeated lines.
+                    overlap = 0
+                    max_k = min(len(tail), len(incoming))
+                    for k in range(max_k, 0, -1):
+                        if tail[-k:] == incoming[:k]:
+                            overlap = k
+                            break
+                    if overlap > 0:
+                        new_lines = incoming[overlap:]
+                    else:
+                        # If the entire incoming chunk already sits inside the recent tail (no new lines), skip it.
+                        found_sub = False
+                        if len(incoming) <= len(tail):
+                            for idx in range(len(tail) - len(incoming), -1, -1):
+                                if tail[idx:idx + len(incoming)] == incoming:
+                                    found_sub = True
+                                    break
+                        if not found_sub:
+                            new_lines = incoming
+                    for line in new_lines:
+                        recent_lines.append(line)
                 if new_lines:
                     quiet_since = time.monotonic()
                     yield f"event: chunk\ndata: {json.dumps({'text': chr(10).join(new_lines), 'fetched_at': fetched}, ensure_ascii=False)}\n\n"
@@ -795,6 +832,7 @@ class _DashboardRoutes:
             Route('/api/settings/request', self.config_request, methods=['GET']),
             Route('/api/settings/change', self.settings_change, methods=['POST']),
             Route('/api/settings/batch', self.settings_batch, methods=['POST']),
+            Route('/api/settings/simulate', self.settings_simulate, methods=['POST']),
             Route('/api/disks', self.disks, methods=['GET']),
             Route('/api/docker-df', self.docker_df, methods=['GET']),
             Route('/api/service-memory', self.service_memory, methods=['GET']),

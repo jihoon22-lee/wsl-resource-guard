@@ -82,6 +82,9 @@ def iter_history(state_path: Path, since: float, fields: tuple | None = HISTORY_
     """Stream finite timestamped rows from SQLite (or legacy daily JSONL) under one deadline."""
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):
+        if fields == ('timestamp', 'severity', 'reasons'):
+            yield from OwnerHistoryDB(state_path).query_alert_rows(since)
+            return
         for record in OwnerHistoryDB(state_path).query_history(since):
             yield {k: record.get(k) for k in fields} if fields is not None else record
         return
@@ -257,6 +260,7 @@ def alert_episodes(records: Iterable[dict], gap_seconds: int = 1800,
     budget = _Budget()
     current: dict | None = None
     previous_ts: float | None = None
+    label_cache: dict[object, str] = {}
     for record in records:
         ts = record.get('timestamp')
         if not isinstance(ts, (int, float)):
@@ -286,7 +290,10 @@ def alert_episodes(records: Iterable[dict], gap_seconds: int = 1800,
         if SEVERITY_RANK.get(severity, 1) > SEVERITY_RANK.get(current['worst_severity'], 0):
             current['worst_severity'] = severity
         for reason in record.get('reasons') or []:
-            label = reason_label(reason)
+            label = label_cache.get(reason)
+            if label is None:
+                label = reason_label(reason)
+                label_cache[reason] = label
             current['_labels'][label] = current['_labels'].get(label, 0) + 1
             current['_last'][label] = reason
         budget.keep(len(episodes), current)
@@ -528,7 +535,7 @@ def memory_attribution(state_path: Path, since: float, bucket_seconds: int,
 
 
 def session_history(state_path: Path, since: float, now: float | None = None,
-                    active_gap: float = 300) -> list[dict]:
+                    active_gap: float = 300, *, limit: int | None = None) -> list[dict]:
     """Sessions seen in history, newest end first, with peak memory.
 
     A session is identified by provider, root PID, and start minute (PIDs are
@@ -536,7 +543,7 @@ def session_history(state_path: Path, since: float, now: float | None = None,
     """
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):
-        return _check_result(OwnerHistoryDB(state_path).query_session_history(since, now=now, active_gap=active_gap))
+        return _check_result(OwnerHistoryDB(state_path).query_session_history(since, now=now, active_gap=active_gap, limit=limit))
     merged: dict[str, dict] = {}
     budget = _Budget()
     deadline = time.monotonic() + READ_SECONDS

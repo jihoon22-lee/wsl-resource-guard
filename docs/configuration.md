@@ -25,7 +25,7 @@ wrg configure-alerts
 | alert_quiet_hours | 예: `23-08`. warning 재알림 억제, 새 경보·critical·회복은 별도 |
 | recovery_sustain_seconds | 정상 재관측 후 회복 확인 시간 |
 
-웹에서는 제한된 숫자 설정만 요청할 수 있습니다. 텍스트·채널 스위치는 로컬 CLI에서 관리합니다.
+웹에서는 숫자 임계값과 야간 억제(`alert_quiet_hours`, `email_quiet_mode`), Gmail 가드레일(`email_recovery_notifications`, `email_burst_window_seconds`, `email_daily_limit`, `email_critical_reminder_seconds`), 심각도별 라우팅(`alert_routing_warning`, `alert_routing_critical`), 주간 리포트·드라이브별 기준을 안전 범위 안에서 일괄 편집할 수 있습니다. 웹 라우팅 편집 시 현재 활성화된 알림 채널이 최소 1개 이상 남아 있어야 하며, 채널 켜기/끄기(`*_enabled`)와 호스트 경보 `0` 비활성화는 로컬 CLI 전용으로 유지합니다.
 시스템 guard의 `state_dir`는 소유자 HOME 아래 절대 경로 또는 `~/` 경로만 지원하며, 심볼릭 링크를 거치는 디렉터리는 거부합니다. 변경 후 `install-root.sh`로 쓰기 허용 경로를 재생성해야 합니다. 실행 중이거나 유닛만 재시작한 경우 기존 설치 경로를 유지하고 재설치 필요 경고를 남깁니다. 사용자 guard는 기존 사용자 권한의 경로를 지원하며 변경 시 재시작이 필요합니다.
 
 외부 알림은 선택 사항입니다. `configure-alerts`는 비밀값을 숨김 입력으로 받고 0600 권한으로 보관합니다.
@@ -55,6 +55,8 @@ heartbeat는 설정한 발송 분을 놓쳐도 알림 worker가 가장 최근 �
 | `warning_swap_out_max_available_gib` | `6.0` | 0.1–1024 | swap-out 경보의 가용 RAM 상한 (GiB) |
 | `warning_host_available_gib` | `2.0` | 0–1024 | Warning: Windows 가용 RAM (GiB, 0=사용 안 함) |
 | `critical_host_available_gib` | `1.0` | 0–1024 | Critical: Windows 가용 RAM (GiB, 0=사용 안 함) |
+| `host_ram_pressure_commit_percent` | `80.0` | 0–100 | Windows 가용 RAM 경보의 최소 커밋 사용률 게이트 (%, 0=게이트 끔) |
+| `host_ram_critical_floor_gib` | `0.5` | 0–16 | 커밋 게이트 미만이어도 즉시 Critical로 판정하는 극한 물리 RAM 하한 (GiB, 0=끔) |
 | `warning_host_commit_percent` | `90.0` | 0–100 | Warning: Windows 커밋 사용률 (%, 0=사용 안 함) |
 | `critical_host_commit_percent` | `97.0` | 0–100 | Critical: Windows 커밋 사용률 (%, 0=사용 안 함) |
 | `host_alert_sustain_seconds` | `120` | 30–3600 | Windows 호스트 경보 지속 시간 (초) |
@@ -71,9 +73,16 @@ heartbeat는 설정한 발송 분을 놓쳐도 알림 worker가 가장 최근 �
 | `history_interval_seconds` | `60` | 10–86400 | 이력 기록 주기 (초) |
 | `retention_days` | `14` | 1–365 | 이력 보존 일수 |
 | `reminder_cooldown_seconds` | `21600` | 60–604800 | Warning 재알림 간격 (초) |
-| `critical_reminder_seconds` | `900` | 60–86400 | Critical 재알림 간격 (초) |
+| `critical_reminder_seconds` | `900` | 60–86400 | Critical 재알림 간격 (초, Push/Toast 등 실시간 채널) |
+| `critical_downgrade_sustain_seconds` | `120` | 0–1800 | Critical→Warning 하강 확정 유지 시간 (초, 경계 플래핑 방지) |
+| `escalation_cooldown_seconds` | `7200` | 60–86400 | 동일 사건 재상승 알림 최소 간격 (초) |
 | `recovery_sustain_seconds` | `120` | 10–3600 | 회복 판정 유지 시간 (초) |
-| `recovery_notifications` | `true` | true / false | 회복 알림 사용 |
+| `recovery_notifications` | `true` | true / false | 회복 알림 사용 (Push/Toast 등 실시간 채널) |
+| `email_recovery_notifications` | `false` | true / false | Gmail 회복 알림 발송 여부 (기본 끔) |
+| `email_critical_reminder_seconds` | `7200` | 300–86400 | Gmail Critical 재알림 간격 (초) |
+| `email_burst_window_seconds` | `300` | 0–3600 | Gmail 버스트 병합 요약 창 (초, 0=끄기) |
+| `email_daily_limit` | `6` | 1–100 | Gmail 일일 알림 발송 상한 (통) |
+| `email_quiet_mode` | `"defer_except_emergency"` | `defer_except_emergency`, `defer_all`, `off` | 야간 시간대 Gmail 처리 방식 (긴급 OOM·WSL RAM 돌파/전체 보류/끔) |
 | `disk_refresh_seconds` | `60` | 15–3600 | 디스크 측정 주기 (초) |
 | `process_warning_sustain_seconds` | `120` | 10–3600 | 세션/MCP 경보 지속 시간 (초) |
 | `warning_available_sustain_seconds` | `30` | 5–600 | 가용 RAM 경보 지속 시간 (초) |
@@ -81,8 +90,8 @@ heartbeat는 설정한 발송 분을 놓쳐도 알림 worker가 가장 최근 �
 | `critical_psi_sustain_seconds` | `30` | 5–600 | Critical PSI 지속 시간 (초) |
 | `warning_swap_out_sustain_seconds` | `30` | 5–600 | swap-out 경보 지속 시간 (초) |
 | `alert_quiet_hours` | `""` | HH[:MM]-HH[:MM] 또는 빈 값 | Warning 재알림 억제 시간대 HH[:MM]-HH[:MM] (빈 값=해제) |
-| `alert_routing_warning` | `""` | `toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Warning 경보 발송 채널 제한 (빈 값=활성 채널 전체) |
-| `alert_routing_critical` | `""` | `toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Critical 경보 발송 채널 제한 (빈 값=활성 채널 전체) |
+| `alert_routing_warning` | `"push,windows_toast,discord,webhook"` | `windows_toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Warning 경보 발송 채널 제한 (기본 Gmail 제외, 빈 값=활성 채널 전체) |
+| `alert_routing_critical` | `""` | `windows_toast,gmail,discord,webhook,push` 쉼표 구분 또는 빈 값 | Critical 경보 발송 채널 제한 (빈 값=활성 채널 전체) |
 | `email_heartbeat_enabled` | `false` | true / false | 정기 이메일 heartbeat 사용 |
 | `email_heartbeat_minute` | `0` | 0–59 | heartbeat 발송 분 |
 | `windows_toast_enabled` | `true` | true / false | Windows 토스트 알림 사용 |

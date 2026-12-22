@@ -266,16 +266,39 @@ def build_weekly_report(state_path: Path, now: float) -> tuple[str, str, str]:
     """(title, text, html) summarising the last 7 days from the guard's files.
 
     Values that were not recorded are reported as missing, never as zero.
+    Uses unified incidents.json when present so 7-day counts match the dashboard.
     """
     from .disks import daily_disk_records
     from .history import (alert_episodes, read_history_downsampled, reason_summary_7d,
                           session_history)
+    from .incidents import incidents_reason_summary_7d, read_store
 
     since = now - 7 * 86400
     rows = read_history_downsampled(state_path, since, 3600)
-    episodes = [e for e in alert_episodes(
-        read_history_downsampled(state_path, since, 300), now=now) if e['start'] >= since]
-    causes = reason_summary_7d(episodes, now=now)[:3]
+    incident_store = None
+    try:
+        loaded = read_store(state_path / 'incidents.json')
+        if loaded.get('updated_at'):
+            incident_store = loaded
+    except (OSError, ValueError):
+        incident_store = None
+    if incident_store is not None:
+        recent_incidents = [
+            r for r in incident_store.get('incidents', [])
+            if isinstance(r.get('opened_at'), (int, float)) and float(r['opened_at']) >= since
+        ]
+        episode_count = len(recent_incidents)
+        total = sum(
+            max(0.0, float(r['resolved_at'] if r.get('state') == 'resolved' and isinstance(r.get('resolved_at'), (int, float)) else now) - float(r['opened_at']))
+            for r in recent_incidents
+        )
+        causes = incidents_reason_summary_7d(incident_store.get('incidents', []), now=now)[:3]
+    else:
+        episodes = [e for e in alert_episodes(
+            read_history_downsampled(state_path, since, 300), now=now) if e['start'] >= since]
+        episode_count = len(episodes)
+        total = sum(e['duration_seconds'] for e in episodes)
+        causes = reason_summary_7d(episodes, now=now)[:3]
     sessions = sorted(session_history(state_path, since, now=now),
                       key=lambda r: -r['peak_rss_kib'])[:5]
     metrics = [r['metrics'] for r in rows if isinstance(r.get('metrics'), dict)]
@@ -291,6 +314,29 @@ def build_weekly_report(state_path: Path, now: float) -> tuple[str, str, str]:
                       (" (일부 관측 또는 과거 수집 상태 미확인 포함)" if psi_incomplete else "")
                       if peak_psi is not None else "PSI 관측 불가 · 기록된 수치 없음")
     peak_swap_out = extreme(max, 'swap_out_mib_per_minute')
+    host_avail_vals = [
+        m['host_memory']['available_bytes']
+        for m in metrics
+        if isinstance(m.get('host_memory'), dict) and isinstance(m['host_memory'].get('available_bytes'), (int, float))
+    ]
+    host_commit_vals = [
+        m['host_memory']['commit_used_bytes'] / m['host_memory']['commit_limit_bytes'] * 100.0
+        for m in metrics
+        if isinstance(m.get('host_memory'), dict)
+        and isinstance(m['host_memory'].get('commit_used_bytes'), (int, float))
+        and isinstance(m['host_memory'].get('commit_limit_bytes'), (int, float))
+        and m['host_memory']['commit_limit_bytes'] > 0
+    ]
+    gpu_util_vals = [
+        m['gpu_summary']['utilization_percent']
+        for m in metrics
+        if isinstance(m.get('gpu_summary'), dict) and isinstance(m['gpu_summary'].get('utilization_percent'), (int, float))
+    ]
+    gpu_vram_vals = [
+        m['gpu_summary']['used_bytes']
+        for m in metrics
+        if isinstance(m.get('gpu_summary'), dict) and isinstance(m['gpu_summary'].get('used_bytes'), (int, float))
+    ]
     disks = daily_disk_records(state_path, 8)
     disk_lines = []
     if len(disks) >= 2:
@@ -305,15 +351,29 @@ def build_weekly_report(state_path: Path, now: float) -> tuple[str, str, str]:
                 change = '변화 없음' if abs(delta) < 0.05 else f"{'+' if delta > 0 else ''}{delta:.1f} GiB"
                 disk_lines.append(
                     f"{disk['id']} 여유 {now_free / 2**30:.1f} GiB ({change}, {disks[0]['date']} 대비)")
-    total = sum(e['duration_seconds'] for e in episodes)
+    mem_lines = [
+        f"최저 가용 RAM {lowest_ram / KIB_PER_GIB:.1f} GiB" if lowest_ram is not None else "가용 RAM 기록 없음",
+        psi_peak_label,
+        f"최고 swap-out {peak_swap_out:.0f} MiB/분" if peak_swap_out is not None else "swap 기록 없음",
+    ]
+    if host_avail_vals or host_commit_vals:
+        parts = []
+        if host_avail_vals:
+            parts.append(f"최저 가용 {min(host_avail_vals) / 2**30:.1f} GiB")
+        if host_commit_vals:
+            parts.append(f"최고 커밋 {max(host_commit_vals):.0f}%")
+        mem_lines.append("Windows 호스트 " + " · ".join(parts))
+    if gpu_util_vals or gpu_vram_vals:
+        parts = []
+        if gpu_util_vals:
+            parts.append(f"최고 사용률 {max(gpu_util_vals):.0f}%")
+        if gpu_vram_vals:
+            parts.append(f"최고 VRAM {max(gpu_vram_vals) / 2**30:.1f} GiB")
+        mem_lines.append("GPU " + " · ".join(parts))
     sections = [
-        ('경보', [f"{len(episodes)}회 · 누적 {total / 3600:.1f}시간"]
+        ('경보', [f"{episode_count}회 · 누적 {total / 3600:.1f}시간"]
          + [f"{c['label']} — {c['episodes']}회" for c in causes]),
-        ('메모리', [
-            f"최저 가용 RAM {lowest_ram / KIB_PER_GIB:.1f} GiB" if lowest_ram is not None else "가용 RAM 기록 없음",
-            psi_peak_label,
-            f"최고 swap-out {peak_swap_out:.0f} MiB/분" if peak_swap_out is not None else "swap 기록 없음",
-        ]),
+        ('메모리', mem_lines),
         ('메모리를 가장 많이 쓴 세션', [
             f"{r['provider']} · {r['project']} — 최대 {r['peak_rss_kib'] / KIB_PER_GIB:.2f} GiB, "
             f"{r['duration_seconds'] / 3600:.1f}시간{' (실행 중)' if not r['ended'] else ''}"

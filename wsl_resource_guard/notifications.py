@@ -10,6 +10,7 @@ from pathlib import Path
 import smtplib
 import ssl
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -145,6 +146,10 @@ class Notifier:
             return NotificationResult("windows_toast", False, "Timeout: Windows interop did not answer")
 
     def _deliver_windows_toast(self, title: str, message: str) -> NotificationResult:
+        # Fast, reliable path: let native wrg-host-agent.exe (>= 0.5.0) show the toast
+        # directly on Windows without spawning powershell.exe over flaky WSL interop/vsock.
+        if hostbridge.enqueue_agent_toast(title, message, self.settings.toast_app_id):
+            return NotificationResult("windows_toast", True, "queued via windows-agent")
         safe_title = html.escape(title[:120])
         safe_message = html.escape(message[:800])
         safe_app_id = self.settings.toast_app_id.replace("'", "''")
@@ -160,6 +165,9 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 """
         try:
             completed = hostbridge.run_powershell(script, timeout=15)
+            if hostbridge._interop_start_failed(completed):
+                time.sleep(hostbridge.INTEROP_RETRY_SECONDS)
+                completed = hostbridge.run_powershell(script, timeout=15)
         except hostbridge.HostUnavailable:
             return NotificationResult("windows_toast", False, "powershell.exe is unavailable")
         except (OSError, subprocess.TimeoutExpired) as exc:

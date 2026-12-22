@@ -140,6 +140,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "reasons": evaluation.reasons,
                     "observations": evaluation.observations,
                     "pending_reasons": evaluation.pending_reasons,
+                    "memory_diagnosis": evaluation.memory_diagnosis,
                     "sessions": [session.to_dict() for session in snapshot.sessions],
                     "mcp": [group.to_dict() for group in snapshot.mcp_groups],
                     "mcp_count": snapshot.mcp_count,
@@ -177,6 +178,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("관찰 항목          " + "; ".join(evaluation.observations))
     if evaluation.pending_reasons:
         print("판정 대기          " + "; ".join(evaluation.pending_reasons))
+    if evaluation.memory_diagnosis:
+        title = str(evaluation.memory_diagnosis.get("title") or "")
+        detail = str(evaluation.memory_diagnosis.get("detail") or "")
+        print(f"메모리 진단        {title}" if title else f"메모리 진단        {detail}")
+        if title and detail:
+            print(f"  상세: {detail}")
+        hint = evaluation.memory_diagnosis.get("hint")
+        if hint:
+            print(f"  권장 조치: {hint}")
     print("디스크")
     for line in disk_summary_lines(metrics.disks):
         print(f"  {line}")
@@ -784,6 +794,87 @@ def cmd_once(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_alerts(args: argparse.Namespace) -> int:
+    if getattr(args, "alerts_action", None) != "simulate":
+        print("사용법: wrg alerts simulate [--days 14] [--set KEY=VAL ...] [--json]", file=sys.stderr)
+        return 2
+    from .simulator import simulate_alert_policy
+    settings = _load_settings(args)
+    changes: dict[str, object] = {}
+    for item in getattr(args, "set", None) or []:
+        if "=" not in item:
+            print(f"--set 형식은 KEY=VALUE 여야 합니다: {item}", file=sys.stderr)
+            return 2
+        key, raw = item.split("=", 1)
+        key = key.strip()
+        if key not in CONFIG_RULES:
+            print(f"알 수 없는 설정 키입니다: {key}", file=sys.stderr)
+            return 2
+        try:
+            changes[key] = parse_config_value(key, raw.strip())
+        except ValueError as exc:
+            print(f"{key}: {exc}", file=sys.stderr)
+            return 2
+    try:
+        result = simulate_alert_policy(settings.state_path, settings, changes, days=args.days)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    cur = result["current"]
+    prop = result["proposed"]
+    print(f"시뮬레이션 기간    최근 {result['days']}일 (표본 {result['sample_count']:,}건)")
+    if result["applied_changes"]:
+        pairs = ", ".join(f"{k}={_toml_literal(v)}" for k, v in result["applied_changes"].items())
+        print(f"제안 변경          {pairs}")
+    print(f"현재 설정          사건 {cur['incidents']}건 (위험 {cur['critical_incidents']}건) · 예상 Gmail {cur['estimated_emails']}통 (일평균 {cur['daily_avg_emails']:.2f}통, 피크 {cur['peak_day_emails']}통)")
+    if result["applied_changes"]:
+        delta = result["delta_emails"]
+        sign = "+" if delta > 0 else ""
+        print(
+            f"제안 설정          사건 {prop['incidents']}건 (위험 {prop['critical_incidents']}건) · "
+            f"예상 Gmail {prop['estimated_emails']}통 (일평균 {prop['daily_avg_emails']:.2f}통, 피크 {prop['peak_day_emails']}통 · "
+            f"{sign}{delta}통 / 감소 {result['reduction_percent']:.1f}%)"
+        )
+    by_cause = prop["by_cause_emails"] or prop["by_cause_incidents"]
+    if by_cause:
+        label = "제안 Gmail 원인" if prop["by_cause_emails"] else "제안 사건 원인"
+        print(f"{label:<16} " + ", ".join(f"{k}={v}" for k, v in by_cause.items()))
+    return 0
+
+
+def cmd_storage(args: argparse.Namespace) -> int:
+    if getattr(args, "storage_action", None) != "prune":
+        print("사용법: wrg storage prune [--confirm] [--no-vacuum] [--json]", file=sys.stderr)
+        return 2
+    from .storage import OwnerHistoryDB
+    settings = _load_settings(args)
+    db = OwnerHistoryDB(settings.state_path)
+    dry_run = not getattr(args, "confirm", False)
+    vacuum = not getattr(args, "no_vacuum", False)
+    result = db.prune_storage(dry_run=dry_run, vacuum=vacuum)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    mib = lambda b: f"{b / 1048576:.2f} MiB"
+    mode = "미리보기 (dry-run)" if dry_run else "정리 완료"
+    print(f"저장소 정리        {mode}")
+    print(f"history.db         {mib(result['db_bytes'])} (여유 페이지 {mib(result['freelist_bytes'])})")
+    if not result["jsonl_imported"]:
+        print("레거시 JSONL       SQLite 이관이 확인되지 않아 삭제 대상에서 제외했습니다.")
+    else:
+        print(f"레거시 JSONL       {result['legacy_files']}개 ({mib(result['legacy_bytes'])})")
+    if not dry_run:
+        print(f"삭제한 파일        {result['removed_files']}개")
+        if vacuum:
+            print(f"DB 회수 용량       {mib(result['reclaimed_db_bytes'])}")
+    elif result["legacy_files"] or result["freelist_bytes"] > 0:
+        print("실제 정리 실행: wrg storage prune --confirm")
+    return 0
+
+
 def cmd_support_bundle(args: argparse.Namespace) -> int:
     from .owner_worker import OwnerData
     from .support_bundle import build_support_bundle
@@ -913,6 +1004,25 @@ def build_parser() -> argparse.ArgumentParser:
     bundle_parser = subparsers.add_parser("support-bundle", help="export redacted diagnostic bundle JSON")
     bundle_parser.add_argument("--output", "-o", help="output JSON path (default: stdout)")
     bundle_parser.set_defaults(func=cmd_support_bundle)
+
+    alerts_parser = subparsers.add_parser("alerts", help="simulate alert thresholds and email guardrails")
+    alerts_subparsers = alerts_parser.add_subparsers(dest="alerts_action")
+    alerts_sim = alerts_subparsers.add_parser("simulate", help="dry-run thresholds and Gmail policy on history.db")
+    alerts_sim.add_argument("--days", type=int, default=14, help="lookback days (1~90)")
+    alerts_sim.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                            help="override a config key for simulation (repeatable)")
+    alerts_sim.add_argument("--json", action="store_true")
+    alerts_sim.set_defaults(func=cmd_alerts)
+    alerts_parser.set_defaults(func=cmd_alerts)
+
+    storage_parser = subparsers.add_parser("storage", help="inspect or prune legacy state storage")
+    storage_subparsers = storage_parser.add_subparsers(dest="storage_action")
+    storage_prune = storage_subparsers.add_parser("prune", help="remove migrated JSONL files and compact history.db")
+    storage_prune.add_argument("--confirm", action="store_true", help="actually delete legacy JSONL and run VACUUM")
+    storage_prune.add_argument("--no-vacuum", action="store_true", help="skip SQLite VACUUM during --confirm")
+    storage_prune.add_argument("--json", action="store_true")
+    storage_prune.set_defaults(func=cmd_storage)
+    storage_parser.set_defaults(func=cmd_storage)
 
     config_parser = subparsers.add_parser("config", help="show or adjust validated thresholds")
     config_subparsers = config_parser.add_subparsers(dest="config_action")

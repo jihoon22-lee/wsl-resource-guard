@@ -16,12 +16,13 @@ type Heartbeat struct {
 }
 
 type Config struct {
-	Enabled             bool   `json:"watchdog_enabled"`
-	TimeoutSeconds      int    `json:"watchdog_timeout_seconds"`
-	ResumeGraceSeconds  int    `json:"resume_grace_seconds"`
-	DiscordWebhookURL   string `json:"discord_webhook_url"`
-	WebhookURL          string `json:"webhook_url"`
-	ToastEnabled        bool   `json:"toast_enabled"`
+	Enabled            bool   `json:"watchdog_enabled"`
+	TimeoutSeconds     int    `json:"watchdog_timeout_seconds"`
+	ResumeGraceSeconds int    `json:"resume_grace_seconds"`
+	DiscordWebhookURL  string `json:"discord_webhook_url"`
+	WebhookURL         string `json:"webhook_url"`
+	ToastEnabled       bool   `json:"toast_enabled"`
+	ToastAppID         string `json:"toast_app_id"`
 }
 
 type EventKind string
