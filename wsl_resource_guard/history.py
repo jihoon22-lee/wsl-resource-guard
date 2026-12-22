@@ -82,6 +82,9 @@ def iter_history(state_path: Path, since: float, fields: tuple | None = HISTORY_
     """Stream finite timestamped rows from SQLite (or legacy daily JSONL) under one deadline."""
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):
+        if fields == ('timestamp', 'severity', 'reasons'):
+            yield from OwnerHistoryDB(state_path).query_alert_rows(since)
+            return
         for record in OwnerHistoryDB(state_path).query_history(since):
             yield {k: record.get(k) for k in fields} if fields is not None else record
         return
@@ -528,7 +531,7 @@ def memory_attribution(state_path: Path, since: float, bucket_seconds: int,
 
 
 def session_history(state_path: Path, since: float, now: float | None = None,
-                    active_gap: float = 300) -> list[dict]:
+                    active_gap: float = 300, *, limit: int | None = None) -> list[dict]:
     """Sessions seen in history, newest end first, with peak memory.
 
     A session is identified by provider, root PID, and start minute (PIDs are
@@ -536,7 +539,7 @@ def session_history(state_path: Path, since: float, now: float | None = None,
     """
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):
-        return _check_result(OwnerHistoryDB(state_path).query_session_history(since, now=now, active_gap=active_gap))
+        return _check_result(OwnerHistoryDB(state_path).query_session_history(since, now=now, active_gap=active_gap, limit=limit))
     merged: dict[str, dict] = {}
     budget = _Budget()
     deadline = time.monotonic() + READ_SECONDS

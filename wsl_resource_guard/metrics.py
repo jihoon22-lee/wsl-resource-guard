@@ -3,10 +3,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import math
+import os
 import time
 
 
 KIB_PER_GIB = 1024 * 1024
+try:
+    _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+except (AttributeError, OSError, ValueError):
+    _PAGE_SIZE = 4096
 
 
 @dataclass(slots=True)
@@ -143,7 +148,7 @@ def read_system_metrics(previous: SystemMetrics | None = None) -> SystemMetrics:
     )
     if previous and now > previous.timestamp:
         elapsed = now - previous.timestamp
-        page_size = 4096
+        page_size = _PAGE_SIZE
         if current.pswpout_pages >= previous.pswpout_pages:
             pages = current.pswpout_pages - previous.pswpout_pages
             current.swap_out_mib_per_minute = pages * page_size / (1024 * 1024) * (60 / elapsed)

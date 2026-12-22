@@ -521,6 +521,22 @@ class _DashboardRoutes:
             payload['disk_thresholds'] = disk_thresholds
         return JSONResponse(await self.call_control(payload))
 
+    async def settings_simulate(self, request: Request) -> Response:
+        body = await _read_json_body(request)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail='시뮬레이션 요청 형식이 올바르지 않습니다.')
+        changes = body.get('changes', {})
+        days = body.get('days', 14)
+        if not isinstance(changes, dict):
+            raise HTTPException(status_code=400, detail='changes는 객체여야 합니다.')
+        if type(days) is not int or not 1 <= days <= 90:
+            raise HTTPException(status_code=400, detail='days는 1~90 사이의 정수여야 합니다.')
+        return JSONResponse(await self.call_control({
+            'op': 'simulate', 'changes': changes, 'days': days,
+        }))
+
     async def disks(self, request: Request) -> Response:
         return JSONResponse(await self.call_control({'op': 'disks', 'force': request.query_params.get('force') == '1'}))
 
@@ -816,6 +832,7 @@ class _DashboardRoutes:
             Route('/api/settings/request', self.config_request, methods=['GET']),
             Route('/api/settings/change', self.settings_change, methods=['POST']),
             Route('/api/settings/batch', self.settings_batch, methods=['POST']),
+            Route('/api/settings/simulate', self.settings_simulate, methods=['POST']),
             Route('/api/disks', self.disks, methods=['GET']),
             Route('/api/docker-df', self.docker_df, methods=['GET']),
             Route('/api/service-memory', self.service_memory, methods=['GET']),

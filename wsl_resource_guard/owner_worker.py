@@ -132,10 +132,15 @@ class OwnerData:
             cached = self._history_cache.get('sessions')
             if cached is not None and time.monotonic() - cached[0] < 120:
                 return cached[1]
-        result = session_history(self._state_path(), time.time() - days * 86400)[:300]
+        result = session_history(self._state_path(), time.time() - days * 86400, limit=300)[:300]
         with self._history_lock:
             self._history_cache['sessions'] = (time.monotonic(), result)
         return result
+
+    def simulate(self, changes: dict | None = None, days: int = 14) -> dict:
+        from .simulator import simulate_alert_policy
+        settings = self._owner_settings()
+        return simulate_alert_policy(settings.state_path, settings, changes or {}, days=days)
 
     def alert_episodes(self, gap_seconds: int = 1800) -> dict:
         """Episodes plus a 7-day per-cause rollup for the alerts view (C4)."""
@@ -257,10 +262,18 @@ class OwnerData:
 def dispatch(operation: str, args: dict, reader=None):
     allowed = {'context', 'history', 'attribution', 'session-history', 'alerts',
                'disks', 'settings', 'config-result', 'gone-endpoints', 'logs',
-               'incidents', 'task-metadata', 'paseo-health'}
+               'incidents', 'task-metadata', 'paseo-health', 'simulate'}
     if operation not in allowed or not isinstance(args, dict):
         raise ValueError('Unsupported owner read operation')
     reader = reader or OwnerData()
+    if operation == 'simulate':
+        changes = args.get('changes')
+        if changes is not None and (not isinstance(changes, dict) or len(changes) > 64):
+            raise ValueError('Invalid simulation changes')
+        days = args.get('days', 14)
+        if type(days) is not int or not 1 <= days <= 90:
+            raise ValueError('Invalid simulation days')
+        return reader.simulate(changes, days=days)
     if operation == 'paseo-health':
         if args:
             raise ValueError('Paseo probe accepts no paths, hosts or commands')

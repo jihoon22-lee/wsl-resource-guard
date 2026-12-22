@@ -21,8 +21,23 @@ AGENT_NAMES = {
     "codex-code-mode": "codex",
     "devin": "devin",
     "gemini": "gemini",
+    "omp": "pi",
     "opencode": "opencode",
+    "pi": "pi",
 }
+
+_WRG_MCP_RE = re.compile(r"(?:^|[\s/])wrg\s+(?:stop-)?mcp(?:\s|$)")
+_MCP_WORD_RE = re.compile(r"(^|[ /@_-])mcp($|[ /@_.-])")
+_AIDER_RE = re.compile(r"(^|[/ ])aider($|[ /])")
+_MCP_MARKERS = (
+    "@modelcontextprotocol/",
+    "@playwright/mcp",
+    "chrome-devtools-mcp",
+    "playwright-mcp",
+    "mcp-server",
+    "server-mcp",
+)
+PI_PROGRAMS = frozenset({"omp", "pi"})
 
 
 @dataclass(slots=True)
@@ -45,19 +60,11 @@ class ProcessInfo:
     @property
     def is_mcp(self) -> bool:
         text = f"{self.name} {self.command}".lower()
-        if "wsl_resource_guard" in text or re.search(r"(?:^|/)wrg\s+(?:stop-)?mcp(?:\s|$)", text):
+        if "wsl_resource_guard" in text or _WRG_MCP_RE.search(text):
             return False
-        markers = (
-            "@modelcontextprotocol/",
-            "@playwright/mcp",
-            "chrome-devtools-mcp",
-            "playwright-mcp",
-            "mcp-server",
-            "server-mcp",
-        )
-        if any(marker in text for marker in markers):
+        if any(marker in text for marker in _MCP_MARKERS):
             return True
-        return bool(re.search(r"(^|[ /@_-])mcp($|[ /@_.-])", text))
+        return bool(_MCP_WORD_RE.search(text))
 
 
 @dataclass(slots=True)
@@ -153,8 +160,10 @@ def detect_provider(process: ProcessInfo) -> str | None:
     command = process.command.lower()
     if "@google/gemini-cli" in command:
         return "gemini"
-    if re.search(r"(^|[/ ])aider($|[ /])", command):
+    if _AIDER_RE.search(command):
         return "aider"
+    if "@mariozechner/pi-coding-agent" in command or _launches_program(command, PI_PROGRAMS):
+        return "pi"
     persistent = _persistent_provider(name, command)
     if persistent:
         return persistent
@@ -501,12 +510,12 @@ def _ancestor_chain(pid: int, processes: dict[int, ProcessInfo]) -> Iterable[int
 
 
 def _session_roots(processes: dict[int, ProcessInfo]) -> dict[int, str]:
+    detected = {pid: detect_provider(proc) for pid, proc in processes.items()}
     roots: dict[int, str] = {}
-    for pid, process in processes.items():
-        provider = detect_provider(process)
+    for pid, provider in detected.items():
         if not provider:
             continue
-        if any(detect_provider(processes[ancestor]) for ancestor in _ancestor_chain(pid, processes)):
+        if any(detected.get(ancestor) for ancestor in _ancestor_chain(pid, processes)):
             continue
         roots[pid] = provider
     return roots
@@ -530,12 +539,12 @@ def _root_assignments(processes: dict[int, ProcessInfo], roots: dict[int, str]) 
     return assignments
 
 
-def project_for_cwd(cwd: str, project_roots: list[str]) -> str | None:
+def project_for_cwd(cwd: str, project_roots: list[str] | list[Path]) -> str | None:
     if not cwd:
         return None
     path = Path(cwd)
     for raw_root in project_roots:
-        root = Path(raw_root).expanduser()
+        root = raw_root if isinstance(raw_root, Path) else Path(raw_root).expanduser()
         try:
             relative = path.relative_to(root)
         except ValueError:
@@ -550,7 +559,7 @@ def _project_for_process(
     process: ProcessInfo,
     root_pid: int,
     processes: dict[int, ProcessInfo],
-    project_roots: list[str],
+    project_roots: list[str] | list[Path],
 ) -> str:
     direct = project_for_cwd(process.cwd, project_roots)
     if direct:
@@ -649,6 +658,7 @@ def apply_cpu_rates(
 
 def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessSnapshot:
     processes = scan_processes(uid)
+    expanded_roots = [Path(raw).expanduser() for raw in project_roots]
     roots = _session_roots(processes)
     assignments = _root_assignments(processes, roots)
     grouped: dict[tuple[int, str], ProjectUsage] = {}
@@ -656,7 +666,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
     for pid, root_pid in assignments.items():
         process = processes[pid]
         provider = roots[root_pid]
-        project = _project_for_process(process, root_pid, processes, project_roots)
+        project = _project_for_process(process, root_pid, processes, expanded_roots)
         key = (root_pid, project)
         usage = grouped.setdefault(key, ProjectUsage(root_pid=root_pid, provider=provider, project=project))
         usage.rss_kib += process.rss_kib
@@ -681,7 +691,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
                 root_pid=root_pid,
                 provider=provider,
                 root_name=root.name,
-                project=project_for_cwd(root.cwd, project_roots) or "(host)",
+                project=project_for_cwd(root.cwd, expanded_roots) or "(host)",
                 age_seconds=root.age_seconds,
                 youngest_process_age_seconds=min(member_ages, default=root.age_seconds),
                 rss_kib=sum(item.rss_kib for item in projects),
@@ -698,7 +708,7 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
         )
     sessions.sort(key=lambda item: item.rss_kib, reverse=True)
     project_usage = sorted(grouped.values(), key=lambda item: item.rss_kib, reverse=True)
-    mcp_groups = _build_mcp_groups(processes, assignments, roots, project_roots)
+    mcp_groups = _build_mcp_groups(processes, assignments, roots, expanded_roots)
     return ProcessSnapshot(
         processes=processes,
         sessions=sessions,
