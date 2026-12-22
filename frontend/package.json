@@ -1,6 +1,6 @@
 {
   "name": "wrg-dashboard-frontend",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,5 +17,10 @@
     "@preact/preset-vite": "^2.10.2",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
+  },
+  "pnpm": {
+    "overrides": {
+      "css-what": ">=8.1.0"
+    }
   }
 }
