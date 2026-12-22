@@ -25,7 +25,7 @@ flowchart LR
 사용자 경로는 root 프로세스에서 직접 열지 않고 고정 연산을 가진 상주 소유자 작업 프로세스(`ResidentOwnerWorker`)가 읽습니다.
 작업 프로세스는 보조 그룹 없이 소유자 UID·기본 GID로 실행되며 파일·출력 크기와 실행 시간을 제한합니다.
 사용자 데이터는 해당 계정 자체가 접근할 수 있어야 합니다. 원시 알림 비밀값은 웹 응답에 포함하지 않습니다.
-시계열 이력(`history.db`)은 크로스-UID 읽기 전용 호환을 위해 `DELETE` 저널 모드로, 컨트롤러 기록(`controller.db`)은 `WAL` 모드로 Python 표준 라이브러리 `sqlite3`에 저장합니다. 기존 JSONL 파일은 첫 실행 시 1회 자동 임포트 후 백업으로 보존합니다.
+시계열 이력(`history.db`)은 크로스-UID 읽기 전용 호환을 위해 `DELETE` 저널 모드로, 컨트롤러 기록(`controller.db`)은 `WAL` 모드로 Python 표준 라이브러리 `sqlite3`에 저장합니다. `history.db`는 5분 프로젝트 집계(`project_bucket_5m`, `bucket_5m_meta`)·`session_rollup`·주기적 `incremental_vacuum`을 유지하며, 이관이 완료된 구형 JSONL 백업은 `wrg storage prune --confirm`으로 안전하게 정리할 수 있습니다.
 
 개발 체크아웃은 하나이며 아래 경로는 설치기가 관리하는 실행 사본입니다. 별도의 `-public` 개발 경로는 필요하지 않습니다.
 CLI/guard는 사용자 `.local/lib/wsl-resource-guard`, 웹/컨트롤러는 `/opt/wsl-resource-guard`에 설치됩니다.
@@ -50,7 +50,7 @@ root 컨트롤러의 실제 신호 전달도 소유자 UID·기본 GID·빈 보�
 
 ## Windows 호출 및 동반 에이전트
 
-Windows 동반 Go 에이전트(`wrg-host-agent.exe`)가 설치돼 있으면 Win32 API로 15초마다 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`을 원자적으로 기록하고, `hostbridge.py`가 이를 1ms 미만으로 읽어 PowerShell 기동 비용을 없앱니다. 동시에 Guard가 기록하는 `wsl-heartbeat.json`을 감시해 절전·재개 유예 이후에도 하트비트가 끊기면 Windows 토스트 및 선택적 Discord/Webhook으로 알립니다(N6).
+Windows 동반 Go 에이전트(`wrg-host-agent.exe` 0.5.0+)가 설치돼 있으면 Win32/NT API(`GlobalMemoryStatusEx`, `NtQuerySystemInformation` 기반 `vmmem`·페이지파일, 60초 GPU 캐시)로 15초마다 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`을 원자적으로 기록하고, `hostbridge.py`가 `mtime_ns` 캐시로 이를 1ms 미만으로 읽어 PowerShell 기동 비용을 없앱니다. 동시에 Guard가 기록하는 `wsl-heartbeat.json`을 감시하고 `toast-queue/`에 적재된 알림을 네이티브 Windows 토스트로 릴레이해 WSL interop 실패를 우회합니다(구버전 에이전트 시 PowerShell 폴백).
 에이전트가 없거나 스냅샷이 오래된 경우 `hostbridge.py`는 마운트된 C: 드라이브의 PowerShell로 자동 폴백합니다. 호스트 조회는 코드에 고정된 읽기 전용 스크립트이며 설정값이나 요청 값을 넣지 않습니다. 호출 전체에 시간 제한을 두고 같은 종류의 호출은 한 번에 하나만 실행하므로, Windows 마운트가 응답하지 않아도 자원 수집과 다른 알림 채널은 계속됩니다. 조회가 연속으로 실패하면 다음 시도까지의 간격을 최대 15분까지 늘리며, 호스트 관측 불가가 10분 이상 이어지면 경고 사건(N11)을 생성합니다.
 호스트 상태는 소유자 Guard만 조회하며 root 컨트롤러는 Windows 실행 파일을 호출하지 않습니다. 조회는 읽기 전용이고 Windows 프로세스나 설정을 바꾸는 기능은 없습니다.
 조회에 실패하면 마지막 관측값을 유지하고 상태로 구분합니다. Windows 프로세스 이름은 최근 표본에만 두고 이력과 알림에는 넣지 않습니다(수치 요약만 `history.db`에 기록).
@@ -61,10 +61,10 @@ Windows 동반 Go 에이전트(`wrg-host-agent.exe`)가 설치돼 있으면 Win3
 
 `incidents.py`는 원인·대상별 사건 ID, revision, 관측 근거와 회복 상태를 관리합니다. Windows 드라이브와 Windows 호스트 메모리 사건은 WSL 재시작을 넘어 같은 사건으로 이어지고, RAM·PSI·swap·OOM·MCP·세션 사건은 해당 부팅 범위입니다. 소유자 상태의 `incidents.json`은 최대 256건·약 3 MiB로 제한하며 생략을 표시합니다. 사건별 대응은 root 공유 `incident-decisions.json`에 별도로 기록합니다. 최신 관측을 잃으면 정상으로 해제하지 않습니다.
 
-`delivery.py`의 단일 worker가 사건·채널·수신처별 전송 상태를 `delivery.json`에 기록합니다. 전송 시도를 먼저 저장하고, 재시작 후 중단된 시도는 접수 미확인으로 처리합니다. 명확한 실패는 제한된 재시도를 사용하며 timeout처럼 결과가 불명확한 전송은 즉시 자동 반복하지 않습니다. 정기 메일·주간 보고도 수집 루프와 분리합니다. `state.json`은 수집기만 쓰고 웹/CLI는 전달 요약을 읽기 전용으로 합칩니다.
+`delivery.py`의 이벤트 구동 단일 worker(유휴 60초 대기, 시간당 ledger 스탬프)가 사건·채널·수신처별 전송 상태와 Gmail 버스트/야간 요약/일일 상한 상태를 `delivery.json`에 기록합니다. 전송 시도를 먼저 저장하고, 재시작 후 중단된 시도는 접수 미확인으로 처리합니다. 명확한 실패는 제한된 재시도를 사용하며 timeout처럼 결과가 불명확한 전송은 즉시 자동 반복하지 않습니다. 정기 메일·주간 보고도 수집 루프와 분리합니다. `state.json`은 수집기만 쓰고 웹/CLI는 전달 요약을 읽기 전용으로 합칩니다.
 
 `actions.py`의 root 소유 `actions.json`은 짧은 미리보기와 조치 기록을 저장합니다. 확인된 전체 프로세스 신원·구성의 fingerprint와 사용자를 대조한 뒤, 첫 신호 전에 실행 상태를 영속화합니다. 동일 ID로 실행을 반복하지 않으며 원래 자식의 잔존을 root 종료와 별도로 확인합니다. 미리보기 120초, 기록 최대 128건이며 새 미리보기 생성 시 만료된 미사용 미리보기와 1일 이전 기록을 정리합니다. 임의 셸·경로·신호 번호는 API가 받지 않습니다.
 
-주요 API는 `/api/incidents`, `/api/targets/<id>`, `/api/actions/preview`, `/api/actions/<id>/execute`, `/api/actions/<id>/escalate`, `/api/actions/<id>`, `/api/settings/batch`, `/api/services/<id>/update`, `/api/services/<id>/logs/stream`, `/api/push/devices`, `/api/support-bundle`, `/api/stream?metrics=1`(멀티탭 공유 팬아웃)입니다. 쓰기에는 기존 Origin·CSRF·Tailscale 경계가 적용됩니다. 구형 웹의 PID 단독/일괄 종료 경로는 제거됐으며 컨트롤러에서도 웹 UID의 직접 `kill`/`kill-stale`은 거부합니다. CLI 종료에도 공용 실행기·서비스 보호가 적용됩니다.
+주요 API는 `/api/incidents`, `/api/targets/<id>`, `/api/actions/preview`, `/api/actions/<id>/execute`, `/api/actions/<id>/escalate`, `/api/actions/<id>`, `/api/settings/batch`, `/api/settings/simulate`, `/api/services/<id>/update`, `/api/services/<id>/logs/stream`, `/api/push/devices`, `/api/support-bundle`, `/api/stream?metrics=1`(멀티탭 공유 팬아웃)입니다. 쓰기에는 기존 Origin·CSRF·Tailscale 경계가 적용됩니다. 구형 웹의 PID 단독/일괄 종료 경로는 제거됐으며 컨트롤러에서도 웹 UID의 직접 `kill`/`kill-stale`은 거부합니다. CLI 종료에도 공용 실행기·서비스 보호가 적용됩니다.
 
 서비스 워커는 같은 사건의 revision·관측 시각만 최대 256건 저장합니다. 웹 페이지·대화 제목·알림 본문은 캐시하지 않습니다. 알림 링크는 허용된 사건 ID로 같은 origin 안에서 만들며 다른 탭의 미완료 입력을 강제로 이동시키지 않습니다.

@@ -5,13 +5,13 @@ WSL2의 메모리·swap·PSI·디스크와 LLM/MCP 프로세스를 감시하고,
 
 ## 주요 기능
 
-- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 SQLite 이력(`history.db`), 드라이브별 디스크 경보 기준 및 VHDX/`.wslconfig` 진단
-- Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`, 미설치 시 PowerShell 자동 폴백)를 통한 호스트 물리 메모리·커밋·페이지파일·vmmem·GPU·`Lxss` VHDX 경로 관측 및 WSL 하트비트 감시(N6)
-- Codex, Claude, OpenCode, Gemini, Aider, Devin, Antigravity 세션·MCP 프로세스 분류, 하위 프로세스 트리 조사 및 2단계 확인 종료(`SIGTERM` → 선택적 `SIGKILL`)
+- RAM·swap 입출력·PSI·OOM·Windows 볼륨·WSL 디스크 관측과 SQLite 롤업 이력(`history.db`), 안전한 레거시 저장소 정리(`wrg storage prune`), 드라이브별 디스크 경보 기준 및 VHDX/`.wslconfig`·Windows↔WSL 캐시 기아 진단
+- Windows 네이티브 Go 동반 에이전트(`wrg-host-agent.exe`, 미설치 시 PowerShell 자동 폴백)를 통한 호스트 물리 메모리·커밋·정확한 페이지파일·`NtQuerySystemInformation` 기반 vmmem·GPU·`Lxss` VHDX 경로 관측, 네이티브 토스트 릴레이(`toast-queue/`) 및 WSL 하트비트 감시(N6)
+- Codex, Claude, OpenCode, Gemini, Aider, Devin, Antigravity, Pi(`omp`/`pi`) 세션·MCP 프로세스 분류, 하위 프로세스 트리 조사 및 2단계 확인 종료(`SIGTERM` → 선택적 `SIGKILL`)
 - 기존 systemd·Docker Compose 서비스 등록, 이름·URL 편집, 실행 상태·자동 실행 독립 제어, 컨테이너별 메모리·재시작·헬스체크 로그 및 실시간 SSE 로그 스트리밍
 - 소유자만 접근하는 Tailscale 순수 ASGI(Starlette + uvicorn) 웹 대시보드 — Preact + TypeScript + Vite 6도메인 UI, 멀티탭 공유 SSE, 키보드 단축키(`1`–`6`, `/`, `r`, `?`), 동기화 시계열 차트, 라이트/다크/웜 테마
-- 임계값·야간 억제·심각도별 알림 채널 라우팅(`alert_routing_warning`/`critical`)·주간 리포트·드라이브별 기준 일괄 편집 및 `SIGHUP` 즉시 반영, 푸시 기기 개별 테스트·삭제·1시간 보류 빠른 조치
-- Incidents 단일 경보 모델(N10 히스테리시스·N11 호스트 관측 불가·서비스 메모리 누수 경보), Windows 알림·Gmail·Discord·범용 webhook·Web Push, 주간 보고서 및 민감정보 마스킹 진단 번들(`wrg support-bundle` / `/api/support-bundle`)
+- 임계값·야간 억제·심각도별 알림 채널 라우팅 태그 선택기(`alert_routing_warning`/`critical`)·Gmail 버스트/야간 요약/일일 상한·14일 실측 시뮬레이션 미리보기(`wrg alerts simulate` / `/api/settings/simulate`)·주간 리포트·드라이브별 기준 일괄 편집 및 `SIGHUP` 즉시 반영
+- Incidents 단일 경보 모델(호스트 Commit% 복합 게이트·Critical 하강 히스테리시스·재상승 쿨다운·N11 호스트 관측 불가·서비스 메모리 누수 경보), Windows 알림·Gmail·Discord·범용 webhook·Web Push, 주간 보고서 및 민감정보 마스킹 진단 번들(`wrg support-bundle` / `/api/support-bundle`)
 
 ## 시작하기
 
@@ -58,7 +58,7 @@ pidfd 미지원 환경에서는 세션 종료 기능을 사용할 수 없습니�
 웹 설정은 일괄 변경 요청을 `SIGHUP`으로 즉시 반영하며, 알림 채널 끄기·호스트 경보 `0` 비활성화·Tailscale 중지는 PC 터미널 전용으로 유지합니다.
 PC 자체가 꺼져 있으면 알림을 보낼 수 없으며 외부 상시 감시는 없습니다. WSL VM이 정지한 경우에는 Windows 동반 에이전트(`wrg-host-agent.exe`)를 설치해 두면 절전·재개 유예 이후 Windows 토스트 및 선택적 Discord/Webhook으로 알립니다.
 
-Windows 호스트 상태는 네이티브 Go 에이전트(`wrg-host-agent.exe`)가 실행 중이면 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`에서 1ms 미만으로 읽고, 에이전트가 없거나 오래된 경우 기존 PowerShell 브리지로 자동 폴백합니다. 호스트 관측 불가가 10분 이상 이어지면(이전에 관측됐거나 일시적 실패 시) 경고 사건(N11)을 생성합니다. 기본 이름(`ext4.vhdx`)이 아닌 가상 디스크는 `wsl_vhd_path`로 지정해야 합니다. GPU 값은 `nvidia-smi`가 있을 때만 표시합니다. 서명되지 않은 로컬 빌드 `wrg-host-agent.exe`는 Windows Defender/SmartScreen 정책에 따라 사용자 허용이 필요할 수 있습니다.
+Windows 호스트 상태는 네이티브 Go 에이전트(`wrg-host-agent.exe`)가 실행 중이면 `%LOCALAPPDATA%\wsl-resource-guard\host-snapshot.json`에서 1ms 미만으로 읽고, 에이전트가 없거나 오래된 경우 기존 PowerShell 브리지로 자동 폴백합니다. 호스트 관측 불가가 10분 이상 이어지면(이전에 관측됐거나 일시적 실패 시) 경고 사건(N11)을 생성합니다. 기본 이름(`ext4.vhdx`)이 아닌 가상 디스크는 `wsl_vhd_path`로 지정해야 합니다. GPU 값은 `nvidia-smi`가 있을 때만 표시합니다. 서명되지 않은 로컬 빌드 `wrg-host-agent.exe`는 Windows Defender/SmartScreen 정책에 따라 사용자 허용이 필요할 수 있으며, 0.5.0의 `NtQuerySystemInformation` vmmem·페이지파일 및 `toast-queue/` 릴레이는 `windows-agent/install-windows.ps1`로 Windows 호스트에 재배포한 뒤 실기기에서 동작합니다.
 
 부팅 복구는 `wrg-services-restore.service` 하나가 등록 정보의 자동 실행 설정대로 수행합니다. 외부 진입점(예: Windows 로그온 작업)은 앱 목록 없이 이 unit을 시작하며, 로그온 트리거는 로그인 전 무인 기동이 아닙니다. PC·WSL 전체 재부팅을 통한 복구는 실증하지 않았습니다.
 

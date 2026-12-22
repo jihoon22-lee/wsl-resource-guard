@@ -1,5 +1,29 @@
 # 변경 기록
 
+## 0.5.0 — 2026-12-22
+
+- **Gmail 과다 알림 방지 파이프라인 및 정확도 개선**:
+  - 기본 Warning 라우팅을 실시간 채널(`alert_routing_warning = "push,windows_toast,discord,webhook"`)로 설정해 Gmail은 Critical 사건 위주로 수신합니다.
+  - Gmail 전용 가드레일을 추가했습니다: 5분 버스트 병합 요약(`email_burst_window_seconds = 300`), 야간 보류 후 아침 요약 및 긴급(OOM·WSL RAM) 돌파(`email_quiet_mode = "defer_except_emergency"`), 일일 발송 상한(`email_daily_limit = 6`), Gmail 회복 메일 기본 비활성화(`email_recovery_notifications = false`), Critical Gmail 재알림 분리(`email_critical_reminder_seconds = 7200`).
+  - `host_ram` 경보에 Windows 커밋 사용률 복합 게이트(`host_ram_pressure_commit_percent = 80.0`)와 극한 물리 RAM 하한 예외(`host_ram_critical_floor_gib = 0.5`)를 적용해 정상 WSL/Windows 파일 캐시 점유로 인한 오경보를 제거했습니다.
+  - Critical 하강 히스테리시스(`critical_downgrade_sustain_seconds = 120`)와 재상승 쿨다운(`escalation_cooldown_seconds = 7200`)으로 임계 경계 플래핑을 차단했습니다.
+  - `notified_keys` 회복 알림 누락 버그, 주간 리포트와 대시보드 7일 사건 수 불일치(`incidents.json` 단일 원천 통일 + 호스트/GPU 통계 추가), `_StreamHub` 유휴 스냅샷 잔존 및 로그 스트림 suffix-prefix 중복 제거를 수정했습니다.
+  - 실제 14일 `history.db` 사본(20,136표본) 시뮬레이션 기준 예상 Gmail 266통(일평균 19.0통, 피크 47통) → 7통(일평균 0.5통, 피크 3통, **-97.4%**)으로 감소했습니다.
+- **Windows Go 동반 에이전트(`wrg-host-agent.exe` 0.5.0) 및 브리지 개선**:
+  - `NtQuerySystemInformation`(`SystemProcessInformation`) 기반으로 권한 제한 없이 SYSTEM/PPL `vmmemWSL` 메모리를 관측하고, `SystemPagefileInformation`으로 정확한 페이지파일 사용량·피크를 수집하며 GPU 조회에 60초 TTL 캐시를 추가했습니다.
+  - WSL interop(`UtilAcceptVsock` / `Invalid argument`) 오류를 우회하는 네이티브 파일 큐 토스트 릴레이(`toast-queue/`, 에이전트 ≥ 0.5.0 시 자동 사용, 구버전 시 PowerShell 폴백)와 설정 가능한 `toast_app_id`를 추가했습니다.
+  - `hostbridge.py`에 60초 에이전트 경로 캐시·distro 캐시·`mtime_ns` 기반 스냅샷 캐시를 도입해 캐시 히트 시 호스트 조회를 13.4ms → 0.88ms로 단축했습니다.
+- **SQLite 롤업·스토리지 정리·폴링 최적화 (로드맵 S4 완료)**:
+  - `DeliveryWorker`를 조건 변수 기반 이벤트 구동(유휴 시 60초 대기, `LEDGER_STAMP_SECONDS = 3600`)으로 전환해 유휴 fsync와 CPU 사용량을 대폭 절감했습니다.
+  - `history.db`에 5분 프로젝트 버킷(`project_bucket_5m`, `bucket_5m_meta`)·`session_rollup`·`idx_resource_samples_sev_ts`와 1회 자동 백필·6시간 주기 `incremental_vacuum(256)`을 추가해 14일 사본 기준 `attribution` 480.1ms → 16.4ms(29.3×), `session_history(7d)` 189.0ms → 2.0ms(94.0×), `alert_episodes(14d)` 355.3ms → 70.0ms(5.1×)로 개선했습니다.
+  - 라이브 `systemctl show` 일괄 호출(`Controller.unit_states`, 10유닛 75.6ms → 22.3ms), `/proc` raw 바이너리 읽기 및 문자열 prefix 프로젝트 매칭, `os.sysconf("SC_PAGE_SIZE")` 동적 페이지 크기를 적용했습니다.
+- **신규 기능 5종 및 프론트엔드 개선**:
+  - **14일 실측 임계값·Gmail 시뮬레이터**: `wrg alerts simulate [--days N] [--set KEY=VAL ...]` CLI, `POST /api/settings/simulate` API, 웹 설정 화면 미리보기 패널을 추가했습니다.
+  - **Windows↔WSL 캐시 기아 상관 진단**: `wrg status` 및 웹 개요 배너에서 Windows 가용 RAM 저하·낮은 Commit%·여유 WSL RAM 조합을 자동 진단하고 `.wslconfig` 조치를 안내합니다.
+  - **안전한 레거시 저장소 정리**: `wrg storage prune [--confirm] [--no-vacuum] [--json]`으로 SQLite 이관이 확인된 구형 JSONL 파일 정리 및 `auto_vacuum=INCREMENTAL` + `VACUUM` 압축을 제공합니다(사본 실측 195.3 MiB → 53.4 MiB, -72.6%).
+  - **`pi`/`omp` 에이전트 탐지**: `omp`, `pi`, `@mariozechner/pi-coding-agent` 세션을 자동 분류합니다.
+  - **웹 알림 채널 라우팅 태그 선택기 & UI 수정**: `alert_routing_warning`/`critical` 태그 토글(웹에서 활성 채널 최소 1개 유지 강제), `email_quiet_mode` 선택기, `interval_seconds` 비례 설정 폴링, GPU+디스크 동시 KPI 표시, 설정 임계값 기반 PSI 배지, 차트 스마트 Y축 스케일 및 오프스크린 임계 표시, 실제 Windows VHDX 경로 자동 채움, 서비스 메모리 피크 상위 6개 정렬을 적용했습니다(번들 gzip 43.32 KiB).
+
 ## 0.4.2 — 2026-12-15
 
 - **프론트엔드·백엔드 계약 버그 및 UX 수정**:
