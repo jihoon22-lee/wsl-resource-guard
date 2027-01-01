@@ -7,20 +7,15 @@ from unittest.mock import MagicMock, patch
 from wsl_resource_guard.config import Settings
 from wsl_resource_guard.notifications import Notifier
 
-_shared = None
-
 
 def setUpModule() -> None:
-    # Never read the real /var/lib/wrg-shared: once a phone is subscribed,
-    # these tests would otherwise push to it.
+    # Never queue a toast or write a fixture heartbeat to an installed Windows agent.
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.windows_agent_dir", return_value=None))
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None))
+    # An installed Web Push subscription must never receive a fixture alert.
     import tempfile
-    from unittest.mock import patch as _patch
-    global _shared
-    _shared = tempfile.TemporaryDirectory()
-    patcher = _patch("wsl_resource_guard.webpush.DEFAULT_SHARED", Path(_shared.name))
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
-    unittest.addModuleCleanup(_shared.cleanup)
+    shared = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch("wsl_resource_guard.webpush.DEFAULT_SHARED", Path(shared)))
 
 
 class NotificationTests(unittest.TestCase):

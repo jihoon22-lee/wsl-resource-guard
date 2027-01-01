@@ -11,10 +11,10 @@ from wsl_resource_guard import guard_install
 
 
 def setUpModule() -> None:
-    # sample() must never run the real nvidia-smi from a unit test.
-    gpu = patch("wsl_resource_guard.gpu.nvidia_smi_path", return_value=None)
-    gpu.start()
-    unittest.addModuleCleanup(gpu.stop)
+    # Never queue a toast or write a fixture heartbeat to an installed Windows agent.
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.windows_agent_dir", return_value=None))
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None))
+    unittest.enterModuleContext(patch("wsl_resource_guard.gpu.nvidia_smi_path", return_value=None))
 
 
 class GuardPathTests(unittest.TestCase):

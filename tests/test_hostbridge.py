@@ -81,6 +81,7 @@ class NormalizeTests(unittest.TestCase):
 
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(hostbridge, "windows_agent_dir", return_value=None))
         self.addCleanup(lambda: _PROBES.pop('host-snapshot', None))
 
     def patched(self, **kwargs):
