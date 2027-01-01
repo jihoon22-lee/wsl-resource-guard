@@ -428,6 +428,17 @@ class _DashboardRoutes:
     async def history(self, request: Request) -> Response:
         return JSONResponse(await self.call_control({'op': 'history', 'range': request.query_params.get('range', '3h')}))
 
+    async def history_detail(self, request: Request) -> Response:
+        from .investigation import validate_detail
+        query = request.query_params
+        if len(query.multi_items()) != len(query) or set(query) - {'at', 'start', 'end'}:
+            raise HTTPException(status_code=400, detail='잘못된 이력 조회 항목입니다.')
+        try:
+            args = validate_detail({k: float(v) for k, v in query.items()})
+        except (ValueError, OverflowError):
+            raise HTTPException(status_code=400, detail='시점 또는 최대 14일 구간을 지정하세요.') from None
+        return JSONResponse(await self.call_control({'op': 'history-detail', **args}))
+
     async def attribution(self, request: Request) -> Response:
         return JSONResponse(await self.call_control({'op': 'attribution', 'range': request.query_params.get('range', '3h')}))
 
@@ -817,6 +828,7 @@ class _DashboardRoutes:
             Route('/api/discover', self.discover, methods=['GET']),
             Route('/api/monitor', self.monitor, methods=['GET']),
             Route('/api/history', self.history, methods=['GET']),
+            Route('/api/history/detail', self.history_detail, methods=['GET']),
             Route('/api/attribution', self.attribution, methods=['GET']),
             Route('/api/session-history', self.session_history, methods=['GET']),
             Route('/api/alerts', self.alerts, methods=['GET']),

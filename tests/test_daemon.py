@@ -26,13 +26,10 @@ from wsl_resource_guard.processes import McpUsage, ProcessSnapshot, SessionUsage
 
 
 def setUpModule() -> None:
-    # sample() must never start the real powershell.exe from a unit test.
-    patcher = patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
-    gpu = patch("wsl_resource_guard.gpu.nvidia_smi_path", return_value=None)
-    gpu.start()
-    unittest.addModuleCleanup(gpu.stop)
+    # Never queue a toast or write a fixture heartbeat to an installed Windows agent.
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.windows_agent_dir", return_value=None))
+    unittest.enterModuleContext(patch("wsl_resource_guard.hostbridge.powershell_path", return_value=None))
+    unittest.enterModuleContext(patch("wsl_resource_guard.gpu.nvidia_smi_path", return_value=None))
 
 
 def metrics(

@@ -1,6 +1,7 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { GaugeBar } from '../components/Charts';
+import { WatchList } from '../components/WatchList';
 import { Badge, EmptyState, StatusNote } from '../components/Ui';
 import {
   fmtGiBFromBytes,
@@ -275,14 +276,18 @@ export function OverviewView() {
               {host?.source === 'windows-agent' ? 'Agent' : host?.status === 'ok' ? '호스트' : '미수집'}
             </Badge>
           </div>
-          {host?.status === 'ok' && hostAvail != null ? (
+          {host?.status === 'ok' ? (
             <>
               <div class="kpi-value mono">{fmtGiBFromBytes(hostAvail, 1)} <span class="kpi-unit">여유</span></div>
-              <GaugeBar percent={hostPct} tone={(hostPct ?? 0) > 88 ? 'warn' : 'ok'} label="Windows RAM" />
+              {hostPct != null && <GaugeBar percent={hostPct} tone={hostPct > 88 ? 'warn' : 'ok'} label="Windows RAM" />}
               <div class="kpi-foot mono">
-                총 {fmtGiBFromBytes(hostTotal, 0)}
-                {commitPct != null && ` · 커밋 ${commitPct.toFixed(0)}%`}
+                총 {fmtGiBFromBytes(hostMem?.total_bytes, 0)}
                 {m.vmmem_bytes != null && ` · vmmem ${fmtGiBFromBytes(m.vmmem_bytes, 1)}`}
+              </div>
+              <div class="kpi-foot mono">
+                커밋{hostMem?.commit_source === 'estimate' ? ' 추정' : ''} {commitPct == null ? '미관측' :
+                  `${fmtPercent(commitPct)} · ${fmtGiBFromBytes(commitUsed)} / ${fmtGiBFromBytes(commitLimit)}`}
+                {hostMem?.commit_peak_bytes != null && <div>부팅 후 최고 {fmtGiBFromBytes(hostMem.commit_peak_bytes)}</div>}
               </div>
             </>
           ) : (
@@ -385,6 +390,7 @@ export function OverviewView() {
         </article>
       </section>
 
+      <WatchList />
       {/* Two-column operational overview */}
       <div class="overview-grid">
         <section class="card">
@@ -479,11 +485,13 @@ export function OverviewView() {
             {host.processes && host.processes.length > 0 && (
               <div>
                 <h3 class="sub-heading">상위 Windows 프로세스</h3>
+                <div class="small muted">{host.processes.some((p) => p.private_working_set_bytes != null)
+                  ? '전용 작업 집합 순 · 전용 / 전체' : '전체 작업 집합 순 · 전용 값 미제공'}</div>
                 <ul class="compact-list">
-                  {host.processes.slice(0, 6).map((p, idx) => (
+                  {host.processes.slice(0, 8).map((p, idx) => (
                     <li class="compact-row" key={`${p.name}-${idx}`}>
                       <span>{p.name}</span>
-                      <span class="mono">{fmtGiBFromBytes(p.working_set_bytes, 2)}</span>
+                      <span class="mono small">{fmtGiBFromBytes(p.private_working_set_bytes, 2)} / {fmtGiBFromBytes(p.working_set_bytes, 2)}</span>
                     </li>
                   ))}
                 </ul>

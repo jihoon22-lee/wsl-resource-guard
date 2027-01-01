@@ -1,39 +1,24 @@
 import { useEffect, useState } from 'preact/hooks';
 import { apiPost } from '../api';
-import { GaugeBar, TimeSeriesChart, type SeriesDef } from '../components/Charts';
+import { GaugeBar } from '../components/Charts';
+import { HistoryExplorer } from './HistoryExplorer';
 import { Badge, EmptyState, StatusNote } from '../components/Ui';
-import { fmtDuration, fmtGiBFromKiB, fmtTime, KIB_PER_GIB, severityLabel } from '../format';
+import { fmtDuration, fmtTime, severityLabel } from '../format';
 import { currentRoute, navigate } from '../router';
 import {
-  attributionData,
   auditData,
-  historyData,
   historyRange,
   incidentsData,
   loadTimelineData,
-  monitorData,
   showNotice,
 } from '../store';
 
 type TimelineTab = 'charts' | 'incidents' | 'audit';
-const RANGES = [
-  ['1h', '1시간'],
-  ['3h', '3시간'],
-  ['12h', '12시간'],
-  ['24h', '24시간'],
-  ['7d', '7일'],
-  ['14d', '14일'],
-];
-const ATTR_COLORS = ['s-0', 's-1', 's-2', 's-3', 's-4', 's-5'];
-
 export function TimelineView() {
   const paramTab = currentRoute.value.params.tab as TimelineTab | undefined;
   const [tab, setTab] = useState<TimelineTab>(
     paramTab && ['charts', 'incidents', 'audit'].includes(paramTab) ? paramTab : 'charts'
   );
-  const [hoverTs, setHoverTs] = useState<number | null>(null);
-  const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
-  const [showHostGpu, setShowHostGpu] = useState<boolean>(true);
   const [busyInc, setBusyInc] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,18 +28,12 @@ export function TimelineView() {
   }, [paramTab]);
 
   useEffect(() => {
-    void loadTimelineData(historyRange.value);
+    if (!currentRoute.value.params.at) void loadTimelineData(historyRange.value);
   }, []);
 
   const switchTab = (next: TimelineTab) => {
     setTab(next);
     navigate('timeline', { tab: next });
-  };
-
-  const changeRange = (r: string) => {
-    setZoomRange(null);
-    setHoverTs(null);
-    void loadTimelineData(r);
   };
 
   const decideIncident = async (id: string, choice: 'acknowledge' | 'defer' | 'resume', minutes?: number) => {
@@ -73,119 +52,8 @@ export function TimelineView() {
     }
   };
 
-  const samples = historyData.value;
-  const attr = attributionData.value;
   const incStore = incidentsData.value;
   const audits = auditData.value;
-  const thresholds = monitorData.value?.thresholds || {};
-
-  // Compute exact shared X-axis domain across ALL charts (fixes audit bug #9 alignment!)
-  const allTimestamps = [
-    ...samples.map((s) => s.timestamp),
-    ...((attr?.rows || []).map((r) => r.timestamp)),
-  ].filter((t) => Number.isFinite(t));
-
-  const fullDomain: [number, number] =
-    allTimestamps.length >= 2
-      ? [Math.min(...allTimestamps), Math.max(...allTimestamps)]
-      : [Date.now() / 1000 - 10800, Date.now() / 1000];
-  const domain: [number, number] = zoomRange || fullDomain;
-
-  const hasHostHistory = samples.some((s) => s.metrics?.host_memory?.available_bytes != null);
-  const hasGpuHistory = samples.some(
-    (s) =>
-      s.metrics?.gpu_summary?.util_percent != null ||
-      s.metrics?.gpu_summary?.utilization_percent != null ||
-      s.metrics?.gpu_summary?.vram_used_mib != null ||
-      s.metrics?.gpu_summary?.used_bytes != null
-  );
-
-  const ramSeries: SeriesDef[] = [
-    {
-      id: 'wsl-ram',
-      label: 'WSL 가용 RAM',
-      colorClass: 's-0',
-      area: true,
-      points: samples.map((s) => ({
-        ts: s.timestamp,
-        value: s.metrics?.mem_available_kib != null ? s.metrics.mem_available_kib / KIB_PER_GIB : null,
-      })),
-    },
-  ];
-  if (showHostGpu && hasHostHistory) {
-    ramSeries.push({
-      id: 'host-ram',
-      label: 'Windows 가용 RAM',
-      colorClass: 's-2',
-      dashed: true,
-      points: samples.map((s) => ({
-        ts: s.timestamp,
-        value:
-          s.metrics?.host_memory?.available_bytes != null
-            ? s.metrics.host_memory.available_bytes / 1024 ** 3
-            : null,
-      })),
-    });
-  }
-
-  const psiSeries: SeriesDef[] = [
-    {
-      id: 'psi-some',
-      label: 'PSI some (60s)',
-      colorClass: 's-1',
-      area: true,
-      points: samples.map((s) => ({ ts: s.timestamp, value: s.metrics?.psi_some_avg60 ?? null })),
-    },
-    {
-      id: 'psi-full',
-      label: 'PSI full (60s)',
-      colorClass: 's-3',
-      points: samples.map((s) => ({ ts: s.timestamp, value: s.metrics?.psi_full_avg60 ?? null })),
-    },
-  ];
-
-  const swapSeries: SeriesDef[] = [
-    {
-      id: 'swap-used',
-      label: 'Swap 사용량',
-      colorClass: 's-4',
-      area: true,
-      points: samples.map((s) => {
-        const tot = s.metrics?.swap_total_kib;
-        const free = s.metrics?.swap_free_kib;
-        return {
-          ts: s.timestamp,
-          value: tot != null && free != null ? Math.max(0, tot - free) / KIB_PER_GIB : null,
-        };
-      }),
-    },
-  ];
-
-  const gpuSeries: SeriesDef[] = hasGpuHistory
-    ? [
-        {
-          id: 'gpu-util',
-          label: 'GPU 사용률 (%)',
-          colorClass: 's-5',
-          area: true,
-          points: samples.map((s) => ({
-            ts: s.timestamp,
-            value: s.metrics?.gpu_summary?.util_percent ?? s.metrics?.gpu_summary?.utilization_percent ?? null,
-          })),
-        },
-      ]
-    : [];
-
-  const attrSeries: SeriesDef[] = (attr?.keys || []).slice(0, 6).map((key, idx) => ({
-    id: `attr-${key}`,
-    label: key,
-    colorClass: ATTR_COLORS[idx % ATTR_COLORS.length],
-    points: (attr?.rows || []).map((r) => ({
-      ts: r.timestamp,
-      value: typeof r.projects?.[key] === 'number' ? r.projects[key] / KIB_PER_GIB : 0,
-    })),
-  }));
-
   const incidents = incStore?.incidents || [];
   const activeIncidents = incidents.filter((i) => i.state !== 'resolved');
   const resolvedIncidents = incidents.filter((i) => i.state === 'resolved');
@@ -199,7 +67,7 @@ export function TimelineView() {
       <div class="view-header">
         <div>
           <h1>타임라인 · 사건</h1>
-          <p class="muted">자원 추이 그래프(드래그 확대·동기화 크로스헤어)와 통합 사건 이력, 감사 로그를 확인합니다.</p>
+          <p class="muted">자원 추이 그래프에서 표본과 구간을 선택해 당시 자원 점유와 사건을 조사합니다.</p>
         </div>
       </div>
 
@@ -233,162 +101,7 @@ export function TimelineView() {
         </button>
       </div>
 
-      {tab === 'charts' && (
-        <div class="view-stack">
-          <div class="chart-controls">
-            <div class="btn-group" role="group" aria-label="조회 기간">
-              {RANGES.map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  class={`btn btn-sm ${historyRange.value === key ? 'btn-primary' : 'btn-secondary'}`}
-                  onClick={() => changeRange(key)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <div class="btn-group">
-              {(hasHostHistory || hasGpuHistory) && (
-                <button
-                  type="button"
-                  class={`btn btn-sm ${showHostGpu ? 'btn-secondary' : 'btn-ghost'}`}
-                  onClick={() => setShowHostGpu(!showHostGpu)}
-                >
-                  {showHostGpu ? '호스트/GPU 겹쳐보기 켜짐' : '호스트/GPU 겹쳐보기'}
-                </button>
-              )}
-              {zoomRange && (
-                <button type="button" class="btn btn-sm btn-secondary" onClick={() => setZoomRange(null)}>
-                  확대 초기화
-                </button>
-              )}
-            </div>
-          </div>
-
-          <TimeSeriesChart
-            id="chart-ram"
-            title="가용 RAM 추이 (드래그하여 구간 확대)"
-            unit="GiB"
-            series={ramSeries}
-            domain={domain}
-            thresholds={[
-              ...(thresholds.warning_available_gib
-                ? [{ value: thresholds.warning_available_gib, label: `Warning ${thresholds.warning_available_gib} GiB`, tone: 'warn' as const }]
-                : []),
-              ...(thresholds.critical_available_gib
-                ? [{ value: thresholds.critical_available_gib, label: `Critical ${thresholds.critical_available_gib} GiB`, tone: 'crit' as const }]
-                : []),
-            ]}
-            hoverTs={hoverTs}
-            onHoverTs={setHoverTs}
-            onZoomRange={(a, b) => setZoomRange([a, b])}
-            formatVal={(v) => `${v.toFixed(2)} GiB`}
-          />
-
-          <TimeSeriesChart
-            id="chart-psi"
-            title="메모리 압력 (PSI 60초 평균)"
-            unit="%"
-            series={psiSeries}
-            domain={domain}
-            thresholds={[
-              ...(thresholds.warning_psi_some_avg60
-                ? [{ value: thresholds.warning_psi_some_avg60, label: `Warning ${thresholds.warning_psi_some_avg60}%`, tone: 'warn' as const }]
-                : []),
-              ...(thresholds.critical_psi_full_avg60
-                ? [{ value: thresholds.critical_psi_full_avg60, label: `Critical ${thresholds.critical_psi_full_avg60}%`, tone: 'crit' as const }]
-                : []),
-            ]}
-            hoverTs={hoverTs}
-            onHoverTs={setHoverTs}
-            onZoomRange={(a, b) => setZoomRange([a, b])}
-            formatVal={(v) => `${v.toFixed(2)}%`}
-          />
-
-          <TimeSeriesChart
-            id="chart-swap"
-            title="Swap 사용량"
-            unit="GiB"
-            series={swapSeries}
-            domain={domain}
-            hoverTs={hoverTs}
-            onHoverTs={setHoverTs}
-            onZoomRange={(a, b) => setZoomRange([a, b])}
-            formatVal={(v) => `${v.toFixed(2)} GiB`}
-          />
-
-          {showHostGpu && hasGpuHistory && (
-            <TimeSeriesChart
-              id="chart-gpu"
-              title="GPU 사용률"
-              unit="%"
-              series={gpuSeries}
-              domain={domain}
-              hoverTs={hoverTs}
-              onHoverTs={setHoverTs}
-              onZoomRange={(a, b) => setZoomRange([a, b])}
-              formatVal={(v) => `${v.toFixed(0)}%`}
-            />
-          )}
-
-          {attrSeries.length > 0 && (
-            <TimeSeriesChart
-              id="chart-attribution"
-              title="프로젝트별 메모리 점유 (동일 시간축 정렬)"
-              unit="GiB"
-              series={attrSeries}
-              domain={domain}
-              stacked
-              hoverTs={hoverTs}
-              onHoverTs={setHoverTs}
-              onZoomRange={(a, b) => setZoomRange([a, b])}
-              formatVal={(v) => `${v.toFixed(2)} GiB`}
-            />
-          )}
-
-          {/* Compact recent samples table — omits repetitive "· 수집 정상" on normal rows (fixes audit bug #9) */}
-          {samples.length > 0 && (
-            <section class="card">
-              <div class="card-head">
-                <h2>최근 샘플 ({Math.min(20, samples.length)}건)</h2>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>시각</th>
-                      <th>상태</th>
-                      <th class="num">가용 RAM</th>
-                      <th class="num">PSI some/full</th>
-                      <th>사유</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {samples
-                      .slice(-20)
-                      .reverse()
-                      .map((s) => (
-                        <tr key={s.timestamp}>
-                          <td class="mono small">{fmtTime(s.timestamp, true)}</td>
-                          <td><Badge tone={s.severity}>{severityLabel(s.severity)}</Badge></td>
-                          <td class="num mono">{fmtGiBFromKiB(s.metrics?.mem_available_kib, 2)}</td>
-                          <td class="num mono">
-                            {s.metrics?.psi_some_avg60 != null ? `${s.metrics.psi_some_avg60.toFixed(1)}%` : '—'} /{' '}
-                            {s.metrics?.psi_full_avg60 != null ? `${s.metrics.psi_full_avg60.toFixed(1)}%` : '—'}
-                          </td>
-                          <td class="small">
-                            {s.reasons && s.reasons.length > 0 ? s.reasons.join(' · ') : <span class="muted">—</span>}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
-        </div>
-      )}
+      {tab === 'charts' && <HistoryExplorer />}
 
       {tab === 'incidents' && (
         <div class="view-stack">
@@ -450,6 +163,7 @@ export function TimelineView() {
                         {inc.state === 'unknown' && <Badge tone="warn">관측 중단</Badge>}
                         <strong>{inc.reason}</strong>
                       </div>
+                      <a class="btn btn-ghost btn-sm" href={`#timeline?tab=charts&at=${inc.opened_at}`}>당시 자원</a>
                       <a
                         href={`#incident?id=${encodeURIComponent(inc.id)}`}
                         class="btn btn-secondary btn-sm"
@@ -527,6 +241,7 @@ export function TimelineView() {
                         {fmtDuration((inc.resolved_at || inc.observed_at || inc.updated_at || inc.opened_at) - inc.opened_at)})
                       </span>
                     </div>
+                    <a class="btn btn-ghost btn-sm" href={`#timeline?tab=charts&at=${inc.opened_at}`}>당시 자원</a>
                     <a
                       href={`#incident?id=${encodeURIComponent(inc.id)}`}
                       class="btn btn-ghost btn-sm"

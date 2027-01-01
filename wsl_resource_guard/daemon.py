@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -26,6 +27,8 @@ from .hostbridge import detected_vhd_path, read_host_snapshot
 from .metrics import KIB_PER_GIB, SystemMetrics, read_system_metrics
 from .notifications import SKIPPED_DETAILS, Notifier, NotificationResult
 from .processes import ProcessSnapshot, SessionUsage, apply_cpu_rates, build_snapshot, process_start_ticks
+from .trends import ProcessObserver
+from .recent import RecentSamples
 from .reporting import build_html_report, build_text_report, collect_resource_rows
 
 
@@ -262,6 +265,8 @@ def _host_conditions(
         )
         floor_limit = floor + (min(0.15, floor * 0.25) if "critical.host_ram" in prev_crit and floor > 0 else 0.0)
         commit_note = f", 커밋 {commit_pct:.0f}%" if commit_pct is not None else ""
+        if commit_note and memory.get("commit_source") == "estimate":
+            commit_note += " (추정)"
         reason = f"Windows 가용 RAM {gib:.1f} GiB{whole}{commit_note}{stale}"
         if gate_passed:
             for level, limit in (("critical", crit_limit), ("warning", warn_limit)):
@@ -276,6 +281,8 @@ def _host_conditions(
                 )
     if commit_pct is not None:
         reason = f"Windows 커밋 {commit_pct:.0f}% ({used / 2**30:.1f} / {limit_bytes / 2**30:.1f} GiB){stale}"
+        if memory.get("commit_source") == "estimate":
+            reason += " (추정)"
         crit_margin = (min(2.0, max(0.5, (settings.critical_host_commit_percent - settings.warning_host_commit_percent) * 0.25))
                        if "critical.host_commit" in prev_crit and settings.critical_host_commit_percent > settings.warning_host_commit_percent > 0 else 0.0)
         for level, limit in (("critical", settings.critical_host_commit_percent - crit_margin if settings.critical_host_commit_percent > 0 else 0.0),
@@ -722,6 +729,8 @@ def _history_metrics(metrics: SystemMetrics) -> dict:
     host_mem, gpu_sum = _extract_host_gpu(raw)
     data = {key: value for key, value in raw.items() if key not in ("host", "gpu")}
     data["disks"] = _history_disks(data.get("disks") or [])
+    if metrics.host:
+        data['host_status'] = metrics.host.get('status')
     if host_mem:
         data["host_memory"] = host_mem
     if gpu_sum:
@@ -730,12 +739,19 @@ def _history_metrics(metrics: SystemMetrics) -> dict:
 
 
 def _history_record(metrics: SystemMetrics, snapshot: ProcessSnapshot, evaluation: Evaluation) -> dict[str, object]:
+    from .storage import MCP_FIELDS
+    from .timeline import condition_kind
     return {
         "timestamp": metrics.timestamp,
         "severity": evaluation.severity,
         "reasons": evaluation.reasons,
         "observations": evaluation.observations,
         "pending_reasons": evaluation.pending_reasons,
+        "events": sorted({condition_kind(c['key']) for c in evaluation.conditions}),
+        "mcp_groups": [
+            {key: getattr(g, key) for key in MCP_FIELDS}
+            for g in snapshot.mcp_groups[:64]
+        ],
         "metrics": _history_metrics(metrics),
         "sessions": [session.to_dict() for session in snapshot.sessions],
         "mcp_rss_kib": snapshot.mcp_rss_kib,
@@ -1047,7 +1063,8 @@ def _persist_incidents(settings: Settings, evaluation: Evaluation, snapshot: Pro
 
 
 def sample(settings: Settings, persist: bool = True,
-           shared_dir: Path = SHARED_DIR, incident_mode: bool = False) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
+           shared_dir: Path = SHARED_DIR, incident_mode: bool = False,
+           observer: ProcessObserver | None = None) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
     state_path = settings.state_path / "state.json"
     state = load_state(state_path)
     newer = state.get("version", STATE_VERSION)
@@ -1067,15 +1084,19 @@ def sample(settings: Settings, persist: bool = True,
     )
     vmmem = metrics.host.get("vmmem") if isinstance(metrics.host.get("vmmem"), dict) else None
     observed, attempted = metrics.host.get("observed_at"), metrics.host.get("attempted_at")
-    if vmmem and type(observed) in (int, float) and type(vmmem.get("working_set_bytes")) is int:
+    if (metrics.host.get("status") == "ok" and vmmem and type(observed) in (int, float)
+            and type(vmmem.get("working_set_bytes")) is int):
         metrics.vmmem_bytes, metrics.vmmem_observed_at = vmmem["working_set_bytes"], float(observed)
     elif previous:
-        metrics.vmmem_bytes, metrics.vmmem_observed_at = previous.vmmem_bytes, previous.vmmem_observed_at
+        # Keep the timestamp as provenance, never count a cached working set
+        # as a new observation after a failure or when vmmem disappears.
+        metrics.vmmem_observed_at = previous.vmmem_observed_at
     metrics.vmmem_attempted_at = float(attempted) if type(attempted) in (int, float) else 0.0
 
     snapshot = build_snapshot(settings.project_roots)
     clock_ticks = os.sysconf("SC_CLK_TCK")
-    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks)
+    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks,
+                               max_interval=2 * settings.interval_seconds)
     sample_gap = previous is None or (
         metrics.timestamp < previous.timestamp
         or metrics.timestamp - previous.timestamp > max(1, 2 * settings.interval_seconds)
@@ -1186,6 +1207,12 @@ def sample(settings: Settings, persist: bool = True,
         "cpu_jiffies": next_cpu,
     }
     if persist:
+        if observer is not None:
+            try:
+                next_state['process_trends'] = observer.observe(snapshot, now, settings.interval_seconds)
+            except Exception as exc:
+                # Ancillary diagnostics must never prevent state, heartbeat or incident writes.
+                print(f"process observation error={type(exc).__name__}", flush=True)
         save_state(state_path, next_state)
         try:
             from .hostbridge import write_wsl_heartbeat
@@ -1209,15 +1236,23 @@ def record_history(
     evaluation: Evaluation,
     last_history: float,
     last_disk_history: float,
+    recent: RecentSamples | None = None,
 ) -> tuple[float, float]:
-    """Append due history records to SQLite WAL; return updated (last_history, last_disk_history)."""
-    if metrics.timestamp - last_history >= settings.history_interval_seconds:
-        append_history(
-            settings.state_path,
-            _history_record(metrics, snapshot, evaluation),
-            settings.retention_days,
-        )
+    """Keep regular and incident sampling independent of notification delivery."""
+    from .identity import boot_id
+    due = metrics.timestamp - last_history >= settings.history_interval_seconds or metrics.timestamp < last_history
+    if due or recent is not None:
+        record = _history_record(metrics, snapshot, evaluation)
+        record['boot_ref'] = boot_id() or None
+    if due:
+        record['cadence'] = math.ceil(settings.history_interval_seconds / settings.interval_seconds) * settings.interval_seconds
+        append_history(settings.state_path, record, settings.retention_days)
         last_history = metrics.timestamp
+    if recent is not None:
+        try:
+            recent.observe(settings, record, evaluation.conditions)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"recent history error={type(exc).__name__}", flush=True)
     if metrics.disks and metrics.timestamp - last_disk_history >= DISK_HISTORY_INTERVAL_SECONDS:
         append_disk_history(settings.state_path, metrics, settings.retention_days)
         last_disk_history = metrics.timestamp
@@ -1457,6 +1492,8 @@ def _run_locked(settings: Settings) -> None:
     _log_config_warnings(settings)
     notify_systemd('READY=1')
     last_feed = time.monotonic()
+    observer = ProcessObserver()
+    recent = RecentSamples()
     while not stopping:
         wake_event.clear()
         try:
@@ -1476,11 +1513,11 @@ def _run_locked(settings: Settings) -> None:
                 print(f"config reload error={type(exc).__name__}: {exc}", flush=True)
         started = time.monotonic()
         try:
-            metrics, snapshot, evaluation = sample(settings, incident_mode=True)
+            metrics, snapshot, evaluation = sample(settings, incident_mode=True, observer=observer)
             deliveries.update_settings(settings)
             deliveries.wake()
             last_history, last_disk_history = record_history(
-                settings, metrics, snapshot, evaluation, last_history, last_disk_history
+                settings, metrics, snapshot, evaluation, last_history, last_disk_history, recent
             )
             if should_log_sample(
                 evaluation.severity, last_logged_severity, time.time(), last_logged_at

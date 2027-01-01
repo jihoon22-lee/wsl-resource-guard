@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 import os
+import math
 import errno
 from pathlib import Path
 import pwd
@@ -53,7 +54,7 @@ class ProcessInfo:
     cwd: str
     cgroup: str
     command: str = field(repr=False)
-    cpu_jiffies: int = 0
+    cpu_jiffies: int | None = 0
     start_ticks: int | None = None
     argv: tuple[str, ...] = field(default=(), repr=False)
 
@@ -77,10 +78,10 @@ class ProjectUsage:
     process_count: int = 0
     mcp_rss_kib: int = 0
     mcp_count: int = 0
-    cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_jiffies: int | None = 0
+    cpu_percent: float | None = None
 
-    def to_dict(self) -> dict[str, int | str]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -98,12 +99,13 @@ class SessionUsage:
     mcp_rss_kib: int = 0
     mcp_count: int = 0
     cgroup: str = ""
-    cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_jiffies: int | None = 0
+    cpu_percent: float | None = None
     # Root is a long-running agent server rather than an interactive session.
     persistent: bool = False
     limits: dict[str, int | None] = field(default_factory=dict)
     projects: list[ProjectUsage] = field(default_factory=list)
+    session_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -122,10 +124,10 @@ class McpUsage:
     rss_kib: int = 0
     swap_kib: int = 0
     process_count: int = 0
-    cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_jiffies: int | None = 0
+    cpu_percent: float | None = None
 
-    def to_dict(self) -> dict[str, int | float | str]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -314,7 +316,7 @@ def _read_process(pid: int, clock_ticks: int, uptime: float, *, expected_uid: in
     try:
         cpu_jiffies = int(fields[11]) + int(fields[12])
     except (ValueError, IndexError):
-        cpu_jiffies = 0
+        cpu_jiffies = None
 
     raw_command = _read_proc_bytes(f"{base}/cmdline", 16384)
     if raw_command:
@@ -639,47 +641,47 @@ def apply_cpu_rates(
     previous: dict,
     now: float,
     clock_ticks: int,
-) -> dict[str, dict[str, float]]:
-    """Set cpu_percent on sessions/projects/MCP groups; return the map to persist.
-
-    Rates are only computed when the root process age is continuous with the
-    stored entry, so a recycled PID never inherits another process's counters.
-    """
+    *, max_interval: float | None = None,
+) -> dict[str, dict[str, object]]:
+    """Only comparable root identities and monotonic counters yield a rate."""
+    from .identity import boot_id, process_identity
     if not isinstance(previous, dict):
         previous = {}
-    next_map: dict[str, dict[str, float]] = {}
+    next_map = {}
+    boot = boot_id()
 
-    def rate(key: str, age_seconds: float, jiffies: int) -> float:
-        next_map[key] = {"jiffies": jiffies, "age": age_seconds, "at": now}
+    def rate(key: str, ident: str, jiffies: int | None, age: float) -> float | None:
+        if not ident or jiffies is None or jiffies < 0:
+            return None
+        next_map[key] = {"jiffies": jiffies, "id": ident, "age": age, "at": now}
         prev = previous.get(key)
-        if not isinstance(prev, dict) or clock_ticks <= 0:
-            return 0.0
-        try:
-            elapsed = now - float(prev["at"])
-            expected_age = float(prev["age"]) + elapsed
-            delta = jiffies - int(prev["jiffies"])
-        except (TypeError, ValueError, KeyError):
-            return 0.0
-        if elapsed <= 0 or delta < 0:
-            return 0.0
-        if abs(age_seconds - expected_age) > max(10.0, elapsed * 0.25):
-            return 0.0
-        return delta / clock_ticks / elapsed * 100.0
+        if not isinstance(prev, dict) or prev.get("id") != ident or clock_ticks <= 0:
+            return None
+        if type(prev.get("at")) not in (int, float) or type(prev.get("jiffies")) is not int:
+            return None
+        elapsed = now - prev["at"]
+        if (not math.isfinite(elapsed) or elapsed <= 0 or not 0 <= prev["jiffies"] <= jiffies
+                or (max_interval is not None and elapsed > max_interval)):
+            return None
+        return (jiffies - prev["jiffies"]) / clock_ticks / elapsed * 100.0
 
-    # session.projects and project_usage share the same ProjectUsage objects.
     for session in snapshot.sessions:
-        session.cpu_percent = rate(str(session.root_pid), session.age_seconds, session.cpu_jiffies)
+        root = snapshot.processes.get(session.root_pid)
+        session.session_id = process_identity(root, boot) if root else ""
+        session.cpu_percent = rate(str(session.root_pid), session.session_id, session.cpu_jiffies, session.age_seconds)
         for project in session.projects:
             project.cpu_percent = rate(
-                f"{session.root_pid}:{project.project}",
-                session.age_seconds,
-                project.cpu_jiffies,
+                f"{session.root_pid}:{project.project}", session.session_id, project.cpu_jiffies, session.age_seconds,
             )
     for group in snapshot.mcp_groups:
-        group.cpu_percent = rate(
-            f"mcp:{group.root_pid}", group.age_seconds, group.cpu_jiffies
-        )
+        root = snapshot.processes.get(group.root_pid)
+        ident = process_identity(root, boot) if root else ""
+        group.cpu_percent = rate(f"mcp:{group.root_pid}", ident, group.cpu_jiffies, group.age_seconds)
     return next_map
+
+
+def _add_ticks(total: int | None, value: int | None) -> int | None:
+    return None if total is None or value is None else total + value
 
 
 def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessSnapshot:
@@ -698,10 +700,15 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
         usage.rss_kib += process.rss_kib
         usage.swap_kib += process.swap_kib
         usage.process_count += 1
-        usage.cpu_jiffies += process.cpu_jiffies
-        if process.is_mcp:
-            usage.mcp_rss_kib += process.rss_kib
-            usage.mcp_count += 1
+        usage.cpu_jiffies = _add_ticks(usage.cpu_jiffies, process.cpu_jiffies)
+
+    # Match the MCP tab and global counters. Children without an MCP marker
+    # still consume memory, and nested launchers belong to a single tree.
+    mcp_groups = _build_mcp_groups(processes, assignments, roots, expanded_roots)
+    for group in mcp_groups:
+        usage = grouped[(group.session_root_pid, group.project)]
+        usage.mcp_rss_kib += group.rss_kib
+        usage.mcp_count += 1
 
     projects_by_root: dict[int, list[ProjectUsage]] = defaultdict(list)
     for usage in grouped.values():
@@ -726,7 +733,8 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
                 mcp_rss_kib=sum(item.mcp_rss_kib for item in projects),
                 mcp_count=sum(item.mcp_count for item in projects),
                 cgroup=root.cgroup,
-                cpu_jiffies=sum(item.cpu_jiffies for item in projects),
+                cpu_jiffies=(None if any(item.cpu_jiffies is None for item in projects)
+                             else sum(item.cpu_jiffies for item in projects)),
                 persistent=_persistent_provider(root.name.lower(), root.command.lower(), root.argv) is not None,
                 limits=scope_limits(root.cgroup),
                 projects=projects,
@@ -734,7 +742,6 @@ def build_snapshot(project_roots: list[str], uid: int | None = None) -> ProcessS
         )
     sessions.sort(key=lambda item: item.rss_kib, reverse=True)
     project_usage = sorted(grouped.values(), key=lambda item: item.rss_kib, reverse=True)
-    mcp_groups = _build_mcp_groups(processes, assignments, roots, expanded_roots)
     return ProcessSnapshot(
         processes=processes,
         sessions=sessions,
@@ -796,7 +803,7 @@ def _build_mcp_groups(
         group.rss_kib += process.rss_kib
         group.swap_kib += process.swap_kib
         group.process_count += 1
-        group.cpu_jiffies += process.cpu_jiffies
+        group.cpu_jiffies = _add_ticks(group.cpu_jiffies, process.cpu_jiffies)
     return sorted(groups.values(), key=lambda item: item.rss_kib, reverse=True)
 
 

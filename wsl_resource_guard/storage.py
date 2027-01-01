@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
@@ -23,6 +24,39 @@ SCHEMA_VERSION = '1'
 HISTORY_DB_NAME = 'history.db'
 CONTROLLER_DB_NAME = 'controller.db'
 SEVERITY_RANK = {'normal': 0, 'warning': 1, 'critical': 2}
+MCP_FIELDS = ('root_pid', 'session_root_pid', 'root_name', 'project', 'provider',
+              'rss_kib', 'swap_kib', 'process_count', 'cpu_percent')
+
+
+def _pack_groups(groups) -> str | None:
+    """Store the field names once per sample instead of once per process."""
+    if not isinstance(groups, list):
+        return None
+    if not groups:
+        return '[]'
+    rows = [[g.get(key) for key in MCP_FIELDS] for g in groups[:64] if isinstance(g, dict)]
+    return json.dumps({'columns': MCP_FIELDS, 'rows': rows}, ensure_ascii=False, separators=(',', ':'))
+
+
+def unpack_groups(value: str | None) -> list[dict] | None:
+    if not value:
+        return None
+    data = json.loads(value)
+    if isinstance(data, dict):
+        return [{k: v for k, v in zip(data['columns'], row) if k in MCP_FIELDS} for row in data['rows']]
+    return [{k: row.get(k) for k in MCP_FIELDS} for row in data]
+
+
+# Compute peaks *after* combining all sessions of one project at a timestamp.
+# The only format argument is an internal, parameterized time predicate.
+_PROJECT_SAMPLES_SQL = """
+    SELECT s.ts,
+           COALESCE(NULLIF(json_extract(p.value, '$.project'), ''), NULLIF(s.project, ''), '(unknown)') AS name,
+           SUM(COALESCE(json_extract(p.value, '$.rss_kib'), s.rss_kib)) AS usage
+    FROM session_samples s LEFT JOIN json_each(s.projects_json) p ON 1
+    WHERE {when}
+    GROUP BY s.ts, name HAVING usage IS NOT NULL
+"""
 
 
 def _ensure_regular_or_absent(path: Path) -> None:
@@ -112,13 +146,16 @@ def _extract_host_gpu(metrics: dict) -> tuple[dict, dict]:
                 'total_bytes': _finite_int(mem.get('total_bytes')),
                 'commit_used_bytes': _finite_int(mem.get('commit_used_bytes')),
                 'commit_limit_bytes': _finite_int(mem.get('commit_limit_bytes')),
+                'commit_peak_bytes': _finite_int(mem.get('commit_peak_bytes')),
+                'commit_source': mem.get('commit_source'),
                 'observed_at': _finite_float(raw_host.get('observed_at')),
             }
     gpu = metrics.get('gpu_summary') if isinstance(metrics.get('gpu_summary'), dict) else None
     if gpu is None:
         raw_gpu = metrics.get('gpu') if isinstance(metrics.get('gpu'), dict) else None
         raw_host = metrics.get('host') if isinstance(metrics.get('host'), dict) else {}
-        if (not raw_gpu or raw_gpu.get('status') != 'ok') and isinstance(raw_host.get('gpu'), dict):
+        if ((not raw_gpu or raw_gpu.get('status') != 'ok') and raw_host.get('status') == 'ok'
+                and isinstance(raw_host.get('gpu'), dict)):
             raw_gpu = dict(raw_host['gpu'])
             raw_gpu.setdefault('observed_at', raw_host.get('observed_at'))
         devices = raw_gpu.get('devices') if isinstance(raw_gpu, dict) and isinstance(raw_gpu.get('devices'), list) else []
@@ -176,18 +213,22 @@ def _row_to_history_record(row: sqlite3.Row) -> dict:
         'psi_some_avg60': row['psi_some_avg60'],
         'psi_full_avg60': row['psi_full_avg60'],
         'psi_status': row['psi_status'] or 'legacy',
-        'swap_in_mib_per_minute': row['swap_in_mib_per_minute'] or 0.0,
-        'swap_out_mib_per_minute': row['swap_out_mib_per_minute'] or 0.0,
-        'oom_kills': row['oom_kills'] or 0,
+        'swap_in_mib_per_minute': row['swap_in_mib_per_minute'],
+        'swap_out_mib_per_minute': row['swap_out_mib_per_minute'],
+        'oom_kills': row['oom_kills'],
         'vmmem_bytes': row['vmmem_bytes'],
         'vmmem_observed_at': row['vmmem_observed_at'] or 0.0,
     }
+    if 'host_status' in row.keys() and row['host_status']:
+        metrics['host_status'] = row['host_status']
     if row['host_observed_at'] is not None:
         metrics['host_memory'] = {
             'available_bytes': row['host_avail_bytes'],
             'total_bytes': row['host_total_bytes'],
             'commit_used_bytes': row['host_commit_used'],
             'commit_limit_bytes': row['host_commit_limit'],
+            'commit_peak_bytes': row['host_commit_peak'] if 'host_commit_peak' in row.keys() else None,
+            'commit_source': row['commit_source'] if 'commit_source' in row.keys() else None,
             'observed_at': row['host_observed_at'],
         }
     if row['gpu_observed_at'] is not None:
@@ -231,6 +272,14 @@ class OwnerHistoryDB:
         self._init_schema(conn)
         self._import_legacy_if_needed(conn)
         self._backfill_rollups_if_needed(conn)
+        if not conn.execute("SELECT 1 FROM meta WHERE key='session_hours'").fetchone():
+            conn.execute("""INSERT OR REPLACE INTO session_hours
+                SELECT CAST(ts / 3600 AS INTEGER), session_key, SUM(rss_kib), MAX(rss_kib),
+                       COUNT(rss_kib), MIN(ts), MAX(ts)
+                FROM session_samples GROUP BY 1, 2""")
+            conn.execute("INSERT INTO meta VALUES('session_hours','1')")
+        # Do not cache the inode until migrations and imports are durable.
+        conn.commit()
         if key is not None:
             if len(self._ready_paths) > 128:
                 self._ready_paths.clear()
@@ -300,6 +349,19 @@ class OwnerHistoryDB:
             );
             CREATE INDEX IF NOT EXISTS idx_session_samples_key_ts
                 ON session_samples(session_key, ts);
+            CREATE TABLE IF NOT EXISTS session_hours (
+                hour INTEGER NOT NULL,
+                session_key TEXT NOT NULL,
+                sum_rss_kib INTEGER,
+                peak_rss_kib INTEGER,
+                samples INTEGER NOT NULL,
+                first_seen REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                PRIMARY KEY (hour, session_key)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS incident_samples (
+                ts REAL PRIMARY KEY, frame TEXT NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS disk_samples (
                 ts REAL PRIMARY KEY,
                 day TEXT NOT NULL,
@@ -338,6 +400,16 @@ class OwnerHistoryDB:
             CREATE INDEX IF NOT EXISTS idx_resource_samples_sev_ts
                 ON resource_samples(severity, ts);
         """)
+        for table, additions in (
+            ('resource_samples', {'host_commit_peak': 'INTEGER', 'commit_source': 'TEXT',
+                                  'cadence': 'INTEGER', 'events_json': 'TEXT', 'boot_ref': 'TEXT',
+                                  'mcp_groups_json': 'TEXT', 'session_count': 'INTEGER', 'host_status': 'TEXT'}),
+            ('session_samples', {'cpu_percent': 'REAL', 'process_count': 'INTEGER', 'mcp_rss_kib': 'INTEGER'}),
+        ):
+            columns = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
+            for column, kind in additions.items():
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
         conn.execute('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)', ('schema_version', SCHEMA_VERSION))
 
     def _insert_resource_row(self, conn: sqlite3.Connection, record: dict) -> None:
@@ -345,11 +417,10 @@ class OwnerHistoryDB:
         metrics = record.get('metrics')
         if ts is None or not isinstance(metrics, dict):
             return
-        already_exists = conn.execute('SELECT 1 FROM resource_samples WHERE ts = ?', (ts,)).fetchone() is not None
         host, gpu = _extract_host_gpu(metrics)
         cpu_some, io_some = _extract_pressure(metrics)
-        conn.execute(
-            """INSERT OR REPLACE INTO resource_samples (
+        inserted = conn.execute(
+            """INSERT OR IGNORE INTO resource_samples (
                 ts, severity, reasons_json, observations_json, pending_json,
                 mem_total_kib, mem_available_kib, swap_total_kib, swap_free_kib,
                 psi_some_avg60, psi_full_avg60, psi_status,
@@ -358,8 +429,9 @@ class OwnerHistoryDB:
                 host_avail_bytes, host_total_bytes, host_commit_used, host_commit_limit, host_observed_at,
                 gpu_used_bytes, gpu_total_bytes, gpu_util, gpu_observed_at,
                 cpu_psi_some, io_psi_some,
-                mcp_rss_kib, mcp_count, mcp_process_count
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                mcp_rss_kib, mcp_count, mcp_process_count, host_commit_peak, commit_source,
+                cadence, events_json, boot_ref, mcp_groups_json, session_count, host_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 ts,
                 str(record.get('severity') or 'unknown'),
@@ -389,11 +461,23 @@ class OwnerHistoryDB:
                 gpu.get('observed_at'),
                 cpu_some,
                 io_some,
-                _finite_int(record.get('mcp_rss_kib')) or 0,
-                _finite_int(record.get('mcp_count')) or 0,
-                _finite_int(record.get('mcp_process_count')) or 0,
+                _finite_int(record.get('mcp_rss_kib')),
+                _finite_int(record.get('mcp_count')),
+                _finite_int(record.get('mcp_process_count')),
+                _finite_int(host.get('commit_peak_bytes')),
+                host.get('commit_source') if host.get('commit_source') in ('performance_info', 'estimate', 'cim') else None,
+                _finite_int(record.get('cadence')),
+                json.dumps(record['events']) if record.get('events') else None,
+                record.get('boot_ref'),
+                _pack_groups(record.get('mcp_groups')),
+                len(record['sessions']) if isinstance(record.get('sessions'), list) else None,
+                metrics.get('host_status'),
             ),
         )
+        # A timestamp identifies one immutable observation. A retry must not
+        # change its raw values while retaining the previous aggregates.
+        if not inserted.rowcount:
+            return
         project_totals: dict[str, int] = {}
         for session in record.get('sessions') or []:
             if not isinstance(session, dict):
@@ -402,39 +486,57 @@ class OwnerHistoryDB:
             pid = _finite_int(session.get('root_pid'))
             if age is None or pid is None:
                 continue
-            started_bucket = round((ts - age) / 60) * 60
             provider = str(session.get('provider') or '')
-            key = f'{provider}:{pid}:{started_bucket:.0f}'
+            ident = session.get('session_id')
+            if isinstance(ident, str) and re.fullmatch('[a-f0-9]{32}', ident):
+                key = 'id:' + ident
+            elif 'session_id' in session:
+                # Missing boot or start token. Keep a single observation, never infer continuity.
+                key = f'unverified:{ts}:{pid}'
+            else:
+                key = f'{provider}:{pid}:{round((ts - age) / 60) * 60:.0f}'
             projects = session.get('projects') if isinstance(session.get('projects'), list) else []
             compact_projects = [
-                {'project': str(p.get('project') or '(unknown)'), 'rss_kib': _finite_int(p.get('rss_kib')) or 0}
-                for p in projects if isinstance(p, dict)
+                {'project': str(p.get('project') or '(unknown)'), 'rss_kib': _finite_int(p.get('rss_kib'))}
+                for p in projects if isinstance(p, dict) and _finite_int(p.get('rss_kib')) is not None
             ]
-            if not compact_projects:
+            if not compact_projects and _finite_int(session.get('rss_kib')) is not None:
                 compact_projects = [
                     {'project': str(session.get('project') or '(unknown)'),
-                     'rss_kib': _finite_int(session.get('rss_kib')) or 0}
+                     'rss_kib': _finite_int(session.get('rss_kib'))}
                 ]
             for part in compact_projects:
                 pname = part['project']
                 project_totals[pname] = project_totals.get(pname, 0) + part['rss_kib']
-            rss_kib = _finite_int(session.get('rss_kib')) or 0
-            mcp_cnt = _finite_int(session.get('mcp_count')) or 0
+            rss_kib = _finite_int(session.get('rss_kib'))
+            mcp_cnt = _finite_int(session.get('mcp_count'))
             pers = 1 if session.get('persistent') else 0
             proj_name = str(session.get('project') or '(unknown)')
             root_name = str(session.get('root_name') or '')
             conn.execute(
                 """INSERT OR REPLACE INTO session_samples (
                     ts, session_key, provider, root_pid, root_name, project,
-                    started_at, rss_kib, swap_kib, mcp_count, persistent, projects_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    started_at, rss_kib, swap_kib, mcp_count, persistent, projects_json,
+                    cpu_percent, process_count, mcp_rss_kib
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ts, key, provider, pid, root_name, proj_name,
-                    ts - age, rss_kib, _finite_int(session.get('swap_kib')) or 0,
+                    ts - age, rss_kib, _finite_int(session.get('swap_kib')),
                     mcp_cnt, pers,
                     json.dumps(compact_projects, ensure_ascii=False, separators=(',', ':')),
+                    _finite_float(session.get('cpu_percent')), _finite_int(session.get('process_count')),
+                    _finite_int(session.get('mcp_rss_kib')),
                 ),
             )
+            conn.execute("""INSERT INTO session_hours VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(hour,session_key) DO UPDATE SET
+                    sum_rss_kib=COALESCE(sum_rss_kib,0)+COALESCE(excluded.sum_rss_kib,0),
+                    peak_rss_kib=MAX(COALESCE(peak_rss_kib,excluded.peak_rss_kib),
+                                     COALESCE(excluded.peak_rss_kib,peak_rss_kib)),
+                    samples=samples+excluded.samples,
+                    first_seen=MIN(first_seen,excluded.first_seen),
+                    last_seen=MAX(last_seen,excluded.last_seen)""",
+                (int(ts // 3600), key, rss_kib, rss_kib, int(rss_kib is not None), ts, ts))
             conn.execute(
                 """INSERT INTO session_rollup (
                     session_key, provider, root_pid, root_name, project,
@@ -444,12 +546,12 @@ class OwnerHistoryDB:
                     started_at = MIN(started_at, excluded.started_at),
                     first_seen = MIN(first_seen, excluded.first_seen),
                     last_seen = MAX(last_seen, excluded.last_seen),
-                    peak_rss_kib = MAX(peak_rss_kib, excluded.peak_rss_kib),
-                    peak_mcp_count = MAX(peak_mcp_count, excluded.peak_mcp_count),
+                    peak_rss_kib = COALESCE(MAX(peak_rss_kib, excluded.peak_rss_kib), peak_rss_kib, excluded.peak_rss_kib),
+                    peak_mcp_count = COALESCE(MAX(peak_mcp_count, excluded.peak_mcp_count), peak_mcp_count, excluded.peak_mcp_count),
                     persistent = MAX(persistent, excluded.persistent)""",
                 (key, provider, pid, root_name, proj_name, ts - age, ts, ts, rss_kib, mcp_cnt, pers),
             )
-        if project_totals and not already_exists:
+        if project_totals or record.get('sessions') == []:
             bkt = int(ts // 300)
             conn.execute(
                 """INSERT INTO bucket_5m_meta (bkt, max_ts, n_ts) VALUES (?, ?, 1)
@@ -484,60 +586,20 @@ class OwnerHistoryDB:
             FROM session_samples
             GROUP BY session_key
         """)
-        # Populate compact 5-minute bucket metadata (4k rows for 14d).
+        # One denominator per observed sample, including a known empty list.
         conn.execute("""
-            INSERT OR REPLACE INTO bucket_5m_meta (bkt, max_ts, n_ts)
-            SELECT CAST(ts / 300 AS INTEGER) AS bkt, MAX(ts), COUNT(DISTINCT ts)
-            FROM session_samples
-            GROUP BY bkt
+            INSERT INTO bucket_5m_meta (bkt, max_ts, n_ts)
+            SELECT CAST(ts / 300 AS INTEGER), MAX(ts), COUNT(*)
+            FROM resource_samples r
+            WHERE r.session_count=0 OR EXISTS(SELECT 1 FROM session_samples s WHERE s.ts=r.ts)
+            GROUP BY 1
         """)
-        # Populate compact 5-minute project rollups (~20k rows for 14d instead of 130k raw rows).
-        conn.execute("""
-            INSERT OR REPLACE INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib)
-            SELECT CAST(ts / 300 AS INTEGER) AS bkt, proj, SUM(ts_rss), MAX(ts_rss)
-            FROM (
-                SELECT ts,
-                       COALESCE(NULLIF(json_extract(projects_json, '$[0].project'), ''), NULLIF(project, ''), '(unknown)') AS proj,
-                       SUM(COALESCE(json_extract(projects_json, '$[0].rss_kib'), rss_kib)) AS ts_rss
-                FROM session_samples
-                WHERE instr(projects_json, '},{') = 0
-                GROUP BY ts, proj
-            )
-            GROUP BY bkt, proj
+        conn.execute(f"""
+            INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib)
+            SELECT CAST(ts / 300 AS INTEGER), name, SUM(usage), MAX(usage)
+            FROM ({_PROJECT_SAMPLES_SQL.format(when='1')})
+            GROUP BY 1, name
         """)
-        multi = conn.execute(
-            "SELECT ts, projects_json FROM session_samples WHERE instr(projects_json, '},{') > 0"
-        ).fetchall()
-        if multi:
-            by_ts: dict[tuple[float, str], int] = {}
-            for row in multi:
-                ts_f = float(row[0])
-                try:
-                    parts = json.loads(row[1])
-                except ValueError:
-                    continue
-                for part in parts:
-                    if isinstance(part, dict):
-                        pname = str(part.get('project') or '(unknown)')
-                        by_ts[(ts_f, pname)] = by_ts.get((ts_f, pname), 0) + int(part.get('rss_kib') or 0)
-            by_bkt: dict[tuple[int, str], list[int]] = {}
-            for (ts_f, pname), kib in by_ts.items():
-                key = (int(ts_f // 300), pname)
-                cur = by_bkt.get(key)
-                if cur is None:
-                    by_bkt[key] = [kib, kib]
-                else:
-                    cur[0] += kib
-                    if kib > cur[1]:
-                        cur[1] = kib
-            for (bkt, pname), (s_kib, p_kib) in by_bkt.items():
-                conn.execute(
-                    """INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib) VALUES (?,?,?,?)
-                       ON CONFLICT(bkt, project) DO UPDATE SET
-                           sum_rss_kib = sum_rss_kib + excluded.sum_rss_kib,
-                           peak_rss_kib = MAX(peak_rss_kib, excluded.peak_rss_kib)""",
-                    (bkt, pname, s_kib, p_kib),
-                )
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('rollups_v050', ?)", (str(time.time()),))
 
     def _import_legacy_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -588,6 +650,8 @@ class OwnerHistoryDB:
                 cutoff = ts - max(1, retention_days) * 86400
                 conn.execute('DELETE FROM resource_samples WHERE ts < ?', (cutoff,))
                 conn.execute('DELETE FROM session_samples WHERE ts < ?', (cutoff,))
+                conn.execute('DELETE FROM session_hours WHERE hour < ?', (int(cutoff // 3600),))
+                conn.execute('DELETE FROM incident_samples WHERE ts < ?', (cutoff,))
                 cutoff_bkt = int(cutoff // 300)
                 conn.execute('DELETE FROM bucket_5m_meta WHERE bkt < ?', (cutoff_bkt,))
                 conn.execute('DELETE FROM project_bucket_5m WHERE bkt < ?', (cutoff_bkt,))
@@ -600,6 +664,21 @@ class OwnerHistoryDB:
                 mode = (conn.execute('PRAGMA auto_vacuum').fetchone() or (0,))[0]
                 if mode == 2:
                     conn.execute('PRAGMA incremental_vacuum(256)')
+        finally:
+            conn.close()
+
+    def append_incident_samples(self, frames: list[tuple[float, str]], retention_days: int) -> None:
+        """Retain at most 1536 frames (48 MiB of JSON), independent of regular samples."""
+        if not frames:
+            return
+        conn = _open_db(self.path, wal=False)
+        try:
+            with conn:
+                self._ensure_ready(conn)
+                conn.executemany('INSERT OR IGNORE INTO incident_samples(ts,frame) VALUES(?,?)', frames)
+                conn.execute('DELETE FROM incident_samples WHERE ts < ?', (frames[-1][0] - 86400 * retention_days,))
+                conn.execute("""DELETE FROM incident_samples WHERE ts <= (
+                    SELECT ts FROM incident_samples ORDER BY ts DESC LIMIT 1 OFFSET 1536)""")
         finally:
             conn.close()
 
@@ -623,6 +702,8 @@ class OwnerHistoryDB:
     def query_history(self, since: float, *, bucket_seconds: int = 0,
                       limit: int | None = None, severity: str | None = None) -> list[dict]:
         from .history import downsample
+        if bucket_seconds > 0 and severity is None:
+            return self.query_chart(since, bucket_seconds)
         conn = _open_db(self.path, readonly=True)
         try:
             clauses = ['ts >= ?']
@@ -637,8 +718,6 @@ class OwnerHistoryDB:
                     (*params, limit),
                 ).fetchall()
                 return [_row_to_history_record(r) for r in reversed(rows)]
-            if bucket_seconds > 0 and severity is None:
-                return self._query_history_bucketed_sql(conn, since, bucket_seconds)
             rows = conn.execute(f'SELECT * FROM resource_samples WHERE {where} ORDER BY ts ASC', params).fetchall()
             records = [_row_to_history_record(r) for r in rows]
             if bucket_seconds > 0:
@@ -647,86 +726,13 @@ class OwnerHistoryDB:
         finally:
             conn.close()
 
-    @staticmethod
-    def _query_history_bucketed_sql(conn: sqlite3.Connection, since: float, bucket_seconds: int) -> list[dict]:
-        """Aggregate worst-case metrics per time bucket directly in SQLite."""
-        agg_rows = conn.execute(
-            """SELECT CAST(ts / ? AS INTEGER) AS bkt,
-                      MAX(ts) AS max_ts,
-                      MAX(CASE severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 WHEN 'normal' THEN 0 ELSE 1 END) AS max_rank,
-                      MIN(mem_available_kib) AS min_mem_avail,
-                      MIN(swap_free_kib) AS min_swap_free,
-                      MAX(swap_total_kib) AS max_swap_total,
-                      MAX(psi_some_avg60) AS max_psi_some,
-                      MAX(psi_full_avg60) AS max_psi_full,
-                      MAX(swap_in_mib_per_minute) AS max_swap_in,
-                      MAX(swap_out_mib_per_minute) AS max_swap_out,
-                      COUNT(DISTINCT COALESCE(psi_status, 'legacy')) AS psi_status_cnt,
-                      MIN(COALESCE(psi_status, 'legacy')) AS psi_status_one,
-                      MAX(CASE WHEN psi_status = 'error' THEN 1 ELSE 0 END) AS has_psi_err
-               FROM resource_samples
-               WHERE ts >= ?
-               GROUP BY bkt
-               ORDER BY bkt ASC""",
-            (bucket_seconds, since),
-        ).fetchall()
-        if not agg_rows:
-            return []
-        latest_ts = [r['max_ts'] for r in agg_rows]
-        # Fetch full row details only for the latest timestamp of each bucket (~300 rows instead of 20k).
-        latest_map: dict[float, sqlite3.Row] = {}
-        chunk_size = 450
-        for i in range(0, len(latest_ts), chunk_size):
-            batch = latest_ts[i:i + chunk_size]
-            marks = ','.join('?' * len(batch))
-            for r in conn.execute(f'SELECT * FROM resource_samples WHERE ts IN ({marks})', batch):
-                latest_map[r['ts']] = r
-        # For buckets whose worst severity is warning/critical, fetch one matching row's reasons/observations.
-        alert_bkts = [r['bkt'] for r in agg_rows if r['max_rank'] > 0]
-        worst_text: dict[int, tuple[str, str, str]] = {}
-        if alert_bkts:
-            for r in conn.execute(
-                """SELECT CAST(ts / ? AS INTEGER) AS bkt, severity, reasons_json, observations_json
-                   FROM resource_samples
-                   WHERE ts >= ? AND severity != 'normal'
-                   ORDER BY ts ASC""",
-                (bucket_seconds, since),
-            ):
-                b = r['bkt']
-                sev = r['severity']
-                rank = SEVERITY_RANK.get(sev, 1)
-                prev = worst_text.get(b)
-                if prev is None or rank > SEVERITY_RANK.get(prev[0], -1):
-                    worst_text[b] = (sev, r['reasons_json'], r['observations_json'])
-        out: list[dict] = []
-        for agg in agg_rows:
-            ts = agg['max_ts']
-            base = latest_map.get(ts)
-            if base is None:
-                continue
-            rec = _row_to_history_record(base)
-            m = rec['metrics']
-            m['mem_available_kib'] = agg['min_mem_avail']
-            m['swap_free_kib'] = agg['min_swap_free']
-            m['swap_total_kib'] = agg['max_swap_total']
-            m['psi_some_avg60'] = agg['max_psi_some']
-            m['psi_full_avg60'] = agg['max_psi_full']
-            m['swap_in_mib_per_minute'] = agg['max_swap_in'] or 0.0
-            m['swap_out_mib_per_minute'] = agg['max_swap_out'] or 0.0
-            has_psi_val = agg['max_psi_some'] is not None or agg['max_psi_full'] is not None
-            if agg['psi_status_cnt'] == 1:
-                m['psi_status'] = agg['psi_status_one']
-            elif has_psi_val:
-                m['psi_status'] = 'partial'
-            else:
-                m['psi_status'] = 'error' if agg['has_psi_err'] else 'missing'
-            wt = worst_text.get(agg['bkt'])
-            if wt is not None:
-                rec['severity'] = wt[0]
-                rec['reasons'] = json.loads(wt[1]) if wt[1] else []
-                rec['observations'] = json.loads(wt[2]) if wt[2] else []
-            out.append(rec)
-        return out
+    def query_chart(self, since: float, bucket_seconds: int) -> list[dict]:
+        from .timeline import chart_rows
+        conn = _open_db(self.path, readonly=True)
+        try:
+            return chart_rows(conn, since, bucket_seconds)
+        finally:
+            conn.close()
 
     def query_alert_rows(self, since: float) -> list[dict]:
         """Fast lightweight scan for alert_episodes(): collapses normal runs and caches reason JSON."""
@@ -764,163 +770,52 @@ class OwnerHistoryDB:
         return out
 
     def query_attribution(self, since: float, bucket_seconds: int, top: int = 7) -> dict:
+        """Use complete five-minute buckets only. Rebuild a partial edge from exact samples."""
+        from .history import project_series
         step = bucket_seconds or 60
         conn = _open_db(self.path, readonly=True)
         conn.row_factory = None
+        buckets = {}
         try:
-            if step >= 300 and step % 300 == 0:
-                has_rollup = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_bucket_5m'"
-                ).fetchone() is not None
-                if has_rollup and conn.execute(
-                    "SELECT 1 FROM meta WHERE key = 'rollups_v050'"
-                ).fetchone() is not None:
-                    return self._query_attribution_rollup(conn, since, step, top)
-            # 1h range (step=60, ~300 rows) or pre-v0.5 read-only fallback.
-            return self._query_attribution_legacy(conn, since, step, top)
+            conn.execute('BEGIN')
+            rollup = step % 300 == 0 and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_bucket_5m'"
+            ).fetchone() and conn.execute("SELECT 1 FROM meta WHERE key='rollups_v050'").fetchone()
+            first_full = math.ceil(since / 300)
+            if rollup:
+                factor = step // 300
+                for key, ts, n in conn.execute("""
+                    SELECT bkt / ?, MAX(max_ts), SUM(n_ts)
+                    FROM bucket_5m_meta WHERE bkt>=? GROUP BY 1""", (factor, first_full)):
+                    buckets[key] = {'timestamp': ts, 'n': n, 'sum': {}, 'peak': {}}
+                for key, name, total, peak in conn.execute("""
+                    SELECT bkt / ?, project, SUM(sum_rss_kib), MAX(peak_rss_kib)
+                    FROM project_bucket_5m WHERE bkt>=? GROUP BY 1, project""", (factor, first_full)):
+                    if key in buckets:
+                        buckets[key]['sum'][name] = total
+                        buckets[key]['peak'][name] = peak
+            if not rollup or first_full * 300 > since:
+                # A missing list in an old sample is not evidence of zero usage.
+                columns = {r[1] for r in conn.execute('PRAGMA table_info(resource_samples)')}
+                empty = 'r.session_count=0 OR ' if 'session_count' in columns else ''
+                period = 'ts>=? AND ts<?' if rollup else 'ts>=?'
+                params = (since, first_full * 300) if rollup else (since,)
+                for key, ts, n in conn.execute(f"""
+                    SELECT CAST(ts / ? AS INTEGER), MAX(ts), COUNT(*)
+                    FROM resource_samples r WHERE {period}
+                        AND ({empty}EXISTS(SELECT 1 FROM session_samples s WHERE s.ts=r.ts))
+                    GROUP BY 1""", (step, *params)):
+                    acc = buckets.setdefault(key, {'timestamp': ts, 'n': 0, 'sum': {}, 'peak': {}})
+                    acc['n'] += n
+                    acc['timestamp'] = max(ts, acc['timestamp'])
+                for ts, name, usage in conn.execute(_PROJECT_SAMPLES_SQL.format(when=period), params):
+                    acc = buckets.get(int(ts // step))
+                    if acc is not None:
+                        acc['sum'][name] = acc['sum'].get(name, 0) + usage
+                        acc['peak'][name] = max(acc['peak'].get(name, 0), usage)
         finally:
             conn.close()
-
-    @staticmethod
-    def _query_attribution_rollup(conn: sqlite3.Connection, since: float, step: int, top: int) -> dict:
-        factor = step // 300
-        min_bkt = int(since // 300)
-        bkt_meta = conn.execute(
-            """SELECT (bkt / ?) AS out_bkt, MAX(max_ts) AS max_ts, SUM(n_ts) AS n_ts
-               FROM bucket_5m_meta
-               WHERE bkt >= ?
-               GROUP BY out_bkt
-               ORDER BY out_bkt ASC""",
-            (factor, min_bkt),
-        ).fetchall()
-        if not bkt_meta:
-            return {'keys': [], 'rows': []}
-        buckets: dict[int, dict] = {
-            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}}
-            for bkt, max_ts, n_ts in bkt_meta
-        }
-        agg = conn.execute(
-            """SELECT (bkt / ?) AS out_bkt, project, SUM(sum_rss_kib), MAX(peak_rss_kib)
-               FROM project_bucket_5m
-               WHERE bkt >= ?
-               GROUP BY out_bkt, project""",
-            (factor, min_bkt),
-        ).fetchall()
-        peaks: dict[str, int] = {}
-        for bkt, proj, sum_rss, peak_rss in agg:
-            acc = buckets.get(int(bkt))
-            if acc is None:
-                continue
-            s_val = int(sum_rss or 0)
-            p_val = int(peak_rss or 0)
-            if s_val:
-                acc['sum'][proj] = s_val
-            if p_val > peaks.get(proj, 0):
-                peaks[proj] = p_val
-        keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
-        keep_set = set(keep)
-        keys = keep + (['기타'] if len(peaks) > len(keep) else [])
-        out_rows = []
-        for _, acc in sorted(buckets.items()):
-            sums: dict[str, int] = {}
-            n = max(1, acc['n'])
-            for name, kib in acc['sum'].items():
-                label = name if name in keep_set else '기타'
-                sums[label] = sums.get(label, 0) + kib
-            out_rows.append({'timestamp': acc['timestamp'],
-                             'projects': {k: round(v / n) for k, v in sums.items()}})
-        return {'keys': keys, 'rows': out_rows}
-
-    @staticmethod
-    def _query_attribution_legacy(conn: sqlite3.Connection, since: float, step: int, top: int) -> dict:
-        bkt_meta = conn.execute(
-            """SELECT CAST(ts / ? AS INTEGER) AS bkt, MAX(ts) AS max_ts, COUNT(DISTINCT ts) AS n_ts
-               FROM session_samples
-               WHERE ts >= ?
-               GROUP BY bkt
-               ORDER BY bkt ASC""",
-            (step, since),
-        ).fetchall()
-        if not bkt_meta:
-            return {'keys': [], 'rows': []}
-        buckets: dict[int, dict] = {
-            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}, 'peak': {}}
-            for bkt, max_ts, n_ts in bkt_meta
-        }
-        sql_rows = conn.execute(
-            """SELECT bkt, project, SUM(ts_rss) AS sum_rss, MAX(ts_rss) AS peak_rss, MAX(has_multi) AS any_multi
-               FROM (
-                   SELECT CAST(ts / ? AS INTEGER) AS bkt, ts,
-                          COALESCE(NULLIF(project, ''), '(unknown)') AS project,
-                          SUM(CASE WHEN instr(projects_json, '},{') = 0 THEN rss_kib ELSE 0 END) AS ts_rss,
-                          MAX(instr(projects_json, '},{')) AS has_multi
-                   FROM session_samples
-                   WHERE ts >= ?
-                   GROUP BY bkt, ts, project
-               )
-               GROUP BY bkt, project""",
-            (step, since),
-        ).fetchall()
-        has_multi = False
-        for bkt, proj, sum_rss, peak_rss, any_multi in sql_rows:
-            if any_multi:
-                has_multi = True
-            acc = buckets.get(int(bkt))
-            if acc is None:
-                continue
-            if sum_rss:
-                acc['sum'][proj] = acc['sum'].get(proj, 0) + int(sum_rss)
-            if peak_rss and int(peak_rss) > acc['peak'].get(proj, 0):
-                acc['peak'][proj] = int(peak_rss)
-        multi_rows = conn.execute(
-            """SELECT ts, projects_json
-               FROM session_samples
-               WHERE ts >= ? AND instr(projects_json, '},{') > 0
-               ORDER BY ts ASC""",
-            (since,),
-        ).fetchall() if has_multi else []
-        if multi_rows:
-            cur_ts: float | None = None
-            cur_usage: dict[str, int] = {}
-
-            def _merge_multi(ts_val: float, usage_map: dict[str, int]) -> None:
-                acc = buckets.get(int(ts_val // step))
-                if acc is None:
-                    return
-                for name, kib in usage_map.items():
-                    acc['sum'][name] = acc['sum'].get(name, 0) + kib
-                    if kib > acc['peak'].get(name, 0):
-                        acc['peak'][name] = kib
-
-            for ts_val, pj in multi_rows:
-                ts_f = float(ts_val)
-                if cur_ts is not None and ts_f != cur_ts:
-                    _merge_multi(cur_ts, cur_usage)
-                    cur_usage = {}
-                cur_ts = ts_f
-                for part in json.loads(pj):
-                    name = str(part.get('project') or '(unknown)')
-                    cur_usage[name] = cur_usage.get(name, 0) + int(part.get('rss_kib') or 0)
-            if cur_ts is not None:
-                _merge_multi(cur_ts, cur_usage)
-        peaks: dict[str, int] = {}
-        for acc in buckets.values():
-            for name, kib in acc['peak'].items():
-                if kib > peaks.get(name, 0):
-                    peaks[name] = kib
-        keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
-        keep_set = set(keep)
-        keys = keep + (['기타'] if len(peaks) > len(keep) else [])
-        out_rows = []
-        for _, acc in sorted(buckets.items()):
-            sums: dict[str, int] = {}
-            n = max(1, acc['n'])
-            for name, kib in acc['sum'].items():
-                label = name if name in keep_set else '기타'
-                sums[label] = sums.get(label, 0) + kib
-            out_rows.append({'timestamp': acc['timestamp'],
-                             'projects': {k: round(v / n) for k, v in sums.items()}})
-        return {'keys': keys, 'rows': out_rows}
+        return project_series(buckets, top)
 
     def query_session_history(self, since: float, now: float | None = None,
                               active_gap: float = 300, *, limit: int | None = None) -> list[dict]:
@@ -1096,6 +991,7 @@ class ControllerDB:
                 ts REAL NOT NULL,
                 service_id TEXT NOT NULL,
                 memory_bytes INTEGER NOT NULL,
+                generation TEXT,
                 PRIMARY KEY (ts, service_id)
             );
             CREATE INDEX IF NOT EXISTS idx_service_memory_ts
@@ -1113,6 +1009,8 @@ class ControllerDB:
                 detail_json TEXT
             );
         """)
+        if 'generation' not in {r[1] for r in conn.execute('PRAGMA table_info(service_memory)')}:
+            conn.execute('ALTER TABLE service_memory ADD COLUMN generation TEXT')
         conn.execute('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)', ('schema_version', SCHEMA_VERSION))
 
     def _import_legacy_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -1171,7 +1069,8 @@ class ControllerDB:
             ),
         )
 
-    def append_service_memory(self, ts: float, values: dict[str, int], retention_days: int = 14) -> None:
+    def append_service_memory(self, ts: float, values: dict[str, int], retention_days: int = 14,
+                              *, generations: dict[str, str] | None = None) -> None:
         if not values:
             return
         conn = _open_db(self.path)
@@ -1180,8 +1079,9 @@ class ControllerDB:
                 self._init_schema(conn)
                 self._import_legacy_if_needed(conn)
                 conn.executemany(
-                    'INSERT OR REPLACE INTO service_memory(ts, service_id, memory_bytes) VALUES (?,?,?)',
-                    [(ts, str(sid), int(mem)) for sid, mem in values.items() if _finite_int(mem) is not None],
+                    'INSERT OR REPLACE INTO service_memory(ts, service_id, memory_bytes, generation) VALUES (?,?,?,?)',
+                    [(ts, str(sid), int(mem), (generations or {}).get(sid))
+                     for sid, mem in values.items() if _finite_int(mem) is not None],
                 )
                 cutoff = ts - max(1, retention_days) * 86400
                 conn.execute('DELETE FROM service_memory WHERE ts < ?', (cutoff,))
@@ -1199,15 +1099,19 @@ class ControllerDB:
                 return []
             min_ts = ts_rows[-1]['ts']
             rows = conn.execute(
-                'SELECT ts, service_id, memory_bytes FROM service_memory WHERE ts >= ? ORDER BY ts ASC',
+                'SELECT * FROM service_memory WHERE ts >= ? ORDER BY ts ASC',
                 (min_ts,),
             ).fetchall()
         finally:
             conn.close()
-        grouped: dict[float, dict[str, int]] = {}
+        grouped: dict[float, dict] = {}
         for row in rows:
-            grouped.setdefault(float(row['ts']), {})[row['service_id']] = int(row['memory_bytes'])
-        return [{'timestamp': ts, 'services': services} for ts, services in sorted(grouped.items())][-limit:]
+            ts = float(row['ts'])
+            sample = grouped.setdefault(ts, {'timestamp': ts, 'services': {}})
+            sample['services'][row['service_id']] = int(row['memory_bytes'])
+            if 'generation' in row.keys() and row['generation']:
+                sample.setdefault('generations', {})[row['service_id']] = row['generation']
+        return list(grouped.values())[-limit:]
 
     def append_audit(self, record: dict, keep_rows: int = 2000) -> None:
         conn = _open_db(self.path)

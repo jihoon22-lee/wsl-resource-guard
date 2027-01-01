@@ -71,9 +71,14 @@ def _load_settings(args: argparse.Namespace) -> Settings:
     return Settings.load(_config_path(args))
 
 
+def _cpu(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}%"
+
+
 def _apply_cpu_rates(settings: Settings, snapshot) -> None:
     state = load_state(settings.state_path / "state.json")
-    apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), time.time(), os.sysconf("SC_CLK_TCK"))
+    apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), time.time(), os.sysconf("SC_CLK_TCK"),
+                    max_interval=2 * settings.interval_seconds)
 
 
 def _notification_state(settings: Settings) -> dict:
@@ -102,7 +107,12 @@ def _host_lines(host: dict) -> list[str]:
     if memory.get("available_bytes") is not None and memory.get("total_bytes"):
         lines.append(f"Windows 가용 RAM   {gib(memory['available_bytes'])} / {gib(memory['total_bytes'])}")
     if memory.get("commit_used_bytes") is not None and memory.get("commit_limit_bytes"):
-        lines.append(f"Windows 커밋      {gib(memory['commit_used_bytes'])} / {gib(memory['commit_limit_bytes'])}")
+        note = " (추정)" if memory.get("commit_source") == "estimate" else ""
+        if memory.get("commit_peak_bytes") is not None:
+            note += f" · 부팅 후 최고 {gib(memory['commit_peak_bytes'])}"
+        lines.append(f"Windows 커밋      {gib(memory['commit_used_bytes'])} / {gib(memory['commit_limit_bytes'])}{note}")
+    else:
+        lines.append("Windows 커밋      미관측")
     if host.get("status") != "ok":
         observed = datetime.fromtimestamp(host["observed_at"]).astimezone()
         lines.append(f"Windows 호스트     마지막 관측 {observed:%H:%M:%S} · 현재 조회 불가: {host.get('error', '')}")
@@ -240,7 +250,7 @@ def cmd_top(args: argparse.Namespace) -> int:
         print(
             f"{usage.root_pid:>8}  {usage.provider:<10} {usage.project[:24]:<24} "
             f"{_gib(usage.rss_kib):>10} {_gib(usage.swap_kib):>10} "
-            f"{usage.cpu_percent:>5.1f}% {usage.process_count:>6} {usage.mcp_count:>5}"
+            f"{_cpu(usage.cpu_percent):>6} {usage.process_count:>6} {usage.mcp_count:>5}"
         )
     return 0
 
@@ -353,14 +363,14 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             f"{session.root_pid:>8}  {session.provider:<10} {_age(session.age_seconds):>8} "
             f"{_age(session.youngest_process_age_seconds):>8} "
             f"{_gib(session.rss_kib):>10} {_gib(session.swap_kib):>10} "
-            f"{session.cpu_percent:>5.1f}% {session.process_count:>6} {session.mcp_count:>5}  "
+            f"{_cpu(session.cpu_percent):>6} {session.process_count:>6} {session.mcp_count:>5}  "
             f"{session.project} [{session.cgroup}]{stale}{limited}"
         )
         if getattr(args, "projects", False):
             for project in session.projects:
                 print(
                     f"          -> {project.project:<24} RSS {_gib(project.rss_kib):>10}, "
-                    f"swap {_gib(project.swap_kib):>10}, CPU {project.cpu_percent:.1f}%, MCP {project.mcp_count}"
+                    f"swap {_gib(project.swap_kib):>10}, CPU {_cpu(project.cpu_percent)}, MCP {project.mcp_count}"
                 )
     return 0
 
@@ -386,7 +396,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     for group in groups:
         print(
             f"{group.root_pid:>8} {group.session_root_pid:>8} {group.provider:<10} {_age(group.age_seconds):>8} "
-            f"{_gib(group.rss_kib):>10} {_gib(group.swap_kib):>10} {group.cpu_percent:>5.1f}% {group.process_count:>5} "
+            f"{_gib(group.rss_kib):>10} {_gib(group.swap_kib):>10} {_cpu(group.cpu_percent):>6} {group.process_count:>5} "
             f"{group.root_name[:20]:<20} {group.project}"
         )
     return 0

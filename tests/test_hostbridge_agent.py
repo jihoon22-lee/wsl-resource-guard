@@ -13,6 +13,28 @@ from wsl_resource_guard import hostbridge
 
 
 class HostBridgeAgentTests(unittest.TestCase):
+    def test_commit_source_and_private_working_set(self):
+        raw = self._agent_payload(500)
+        old = hostbridge.normalize(raw)
+        self.assertEqual(old['memory']['commit_source'], 'estimate')
+        self.assertIsNone(old['memory']['commit_peak_bytes'])
+        self.assertIsNone(old['processes'][0]['private_working_set_bytes'])
+        raw['memory'].update(commit_source='performance_info', commit_peak=31 * 2**30)
+        raw['top'][0]['private_ws'] = 7 * 2**30
+        new = hostbridge.normalize(raw)
+        self.assertEqual(new['memory']['commit_source'], 'performance_info')
+        self.assertEqual(new['memory']['commit_peak_bytes'], 31 * 2**30)
+        self.assertEqual(new['processes'][0]['private_working_set_bytes'], 7 * 2**30)
+        self.assertEqual(new['processes'][0]['working_set_bytes'], 8 * 2**30)
+        self.assertEqual(new['vmmem']['private_bytes'], 6 * 2**30)
+        raw['top'][0]['private_ws'] = -1
+        raw['memory'].update(committed=None, commit_limit=None)
+        failed = hostbridge.normalize(raw)
+        self.assertIsNone(failed['processes'][0]['private_working_set_bytes'])
+        self.assertIsNone(failed['memory']['commit_source'])
+        self.assertIsNone(failed['memory']['commit_peak_bytes'])
+        self.assertIsNotNone(failed['memory']['available_bytes'])
+
     def _agent_payload(self, observed_at: float) -> dict:
         return {
             'schema': 1,

@@ -16,6 +16,18 @@ import (
 
 const AgentVersion = snapshot.AgentVersion
 
+// Commit counters are system-wide page counts. A failed or invalid query
+// leaves all three unavailable, independently of physical RAM collection.
+func setCommit(mem *snapshot.MemoryInfo, used, limit, peak, page uint64) {
+	if page == 0 || limit == 0 || used > math.MaxInt64/page || limit > math.MaxInt64/page || peak > math.MaxInt64/page {
+		return
+	}
+	mem.Committed = snapshot.U64Ptr(used * page)
+	mem.CommitLimit = snapshot.U64Ptr(limit * page)
+	mem.CommitPeak = snapshot.U64Ptr(peak * page)
+	mem.CommitSource = "performance_info"
+}
+
 // CollectGPU queries nvidia-smi if available on the host; returns nil when no NVIDIA GPU is present.
 func CollectGPU(ctx context.Context) *snapshot.GPUSnapshot {
 	path, err := exec.LookPath("nvidia-smi")

@@ -124,7 +124,9 @@ export function IncidentDetailView() {
           </div>
           <div class="kv-item">
             <dt>발생 시각</dt>
-            <dd class="mono small">{fmtTime(incident.opened_at, true)}</dd>
+            <dd class="mono small">{fmtTime(incident.opened_at, true)}{' '}
+              <a href={`#timeline?tab=charts&at=${incident.opened_at}`}>당시 자원 보기 →</a>
+            </dd>
           </div>
           {incident.observed_at && (
             <div class="kv-item">

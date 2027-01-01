@@ -38,6 +38,7 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(data['memory'], {
             'total_bytes': 32 * 2 ** 30, 'available_bytes': 7 * 2 ** 30,
             'commit_used_bytes': 40 * 2 ** 30, 'commit_limit_bytes': 100 * 2 ** 30,
+            'commit_peak_bytes': None, 'commit_source': 'cim',
             'pagefile_allocated_bytes': 70000 * 2 ** 20, 'pagefile_used_bytes': 3000 * 2 ** 20,
             'pagefile_peak_bytes': 27000 * 2 ** 20})
         self.assertEqual(data['vmmem'], {'working_set_bytes': 12 * 2 ** 30, 'private_bytes': 14 * 2 ** 30})
@@ -80,6 +81,7 @@ class NormalizeTests(unittest.TestCase):
 
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(hostbridge, "windows_agent_dir", return_value=None))
         self.addCleanup(lambda: _PROBES.pop('host-snapshot', None))
 
     def patched(self, **kwargs):

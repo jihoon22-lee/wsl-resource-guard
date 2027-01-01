@@ -210,7 +210,7 @@ class RootIsolationTests(unittest.TestCase):
             marker = 'ROOT_ONLY_MARKER_7f120b'
             fixture_file.write_text(json.dumps({'slot': marker, 'commit': marker, 'metrics': {'marker': marker}}))
             fixture_file.chmod(0o600)
-            for path in (state / 'state.json', state / 'weekly-report.json',
+            for path in (state / 'state.json', state / 'weekly-report.json', state / 'recent.json',
                          state / 'incidents.json',
                          state / 'config-request-result.json', state / 'push-expired.json', cli / 'BUILD.json',
                          config / 'secrets.json', home / '.local/state/opencode-web.log'):
@@ -227,6 +227,10 @@ class RootIsolationTests(unittest.TestCase):
                                                           package / 'owner_worker.py')
             worker = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(worker)
+            for operation, args in (('history', {'range': '10m'}),
+                                    ('history-detail', {'at': datetime.now().timestamp()})):
+                with self.subTest(operation=operation), self.assertRaises(OSError):
+                    worker.call_owner(owner, operation, args)
             for operation, args in (('context', {}), ('settings', {}), ('config-result', {}),
                                     ('incidents', {}),
                                     ('history', {}), ('attribution', {}), ('session-history', {}),

@@ -1,5 +1,6 @@
 interval_seconds = 15
 history_interval_seconds = 60
+incident_samples_enabled = true
 retention_days = 14
 reminder_cooldown_seconds = 21600
 critical_reminder_seconds = 900

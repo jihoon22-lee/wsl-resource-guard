@@ -141,7 +141,10 @@ class StorageRollupAndPruneTests(unittest.TestCase):
                 self.assertIsNotNone(marker)
             finally:
                 conn.close()
-            self.assertEqual(memory_attribution(state, now - 3 * 3600, 300), attr_legacy)
+            # The new sample explicitly reports no sessions. Preserve that
+            # zero-usage observation independently of the backfilled rows.
+            expected = dict(attr_legacy, rows=[*attr_legacy['rows'], {'timestamp': now, 'projects': {}}])
+            self.assertEqual(memory_attribution(state, now - 3 * 3600, 300), expected)
             self.assertEqual(session_history(state, now - 86400, now=now, limit=10), sess_legacy)
 
     def test_prune_storage_guards_unimported_and_vacuums_on_confirm(self):

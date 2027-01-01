@@ -383,7 +383,11 @@ class HostLineTests(unittest.TestCase):
         memory = {"total_bytes": 32 * 2**30, "available_bytes": 4 * 2**30, "commit_used_bytes": None,
                   "commit_limit_bytes": 100 * 2**30}
         ok = _host_lines({"schema": 1, "status": "ok", "observed_at": 1000.0, "memory": memory})
-        self.assertEqual(len(ok), 1)                      # the unreported commit value is omitted, not 0
+        self.assertIn("미관측", ok[1])
+        self.assertNotIn("0.00", ok[1])
+        estimated = _host_lines({"schema": 1, "status": "ok", "observed_at": 1000.0,
+                                 "memory": dict(memory, commit_used_bytes=5 * 2**30, commit_source="estimate")})
+        self.assertIn("추정", estimated[1])
         self.assertIn("4.00 GiB / 32.00 GiB", ok[0])
         stale = _host_lines({"schema": 1, "status": "timeout", "observed_at": 1000.0, "error": "응답 없음",
                              "memory": memory})

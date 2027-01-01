@@ -53,6 +53,24 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(assignments[12], 10)
         self.assertEqual(assignments[13], 10)
 
+    def test_session_mcp_uses_the_entire_tree_once(self) -> None:
+        processes = {
+            10: process(10, 1, "claude"),
+            11: process(11, 10, "node", "node chrome-devtools-mcp"),
+            12: process(12, 11, "node", "node chrome-devtools-mcp/launcher"),
+            13: process(13, 12, "browser"),
+            14: process(14, 10, "build"),
+        }
+        processes[13].cpu_jiffies = None
+        with patch("wsl_resource_guard.processes.scan_processes", return_value=processes):
+            snap = build_snapshot(["/home/demo/projects"])
+        session, = snap.sessions
+        self.assertEqual((session.mcp_count, session.mcp_rss_kib), (1, 300))
+        self.assertEqual(session.mcp_rss_kib, snap.mcp_rss_kib)
+        self.assertEqual(session.rss_kib, 500)
+        self.assertIsNone(session.cpu_jiffies)
+        self.assertIsNone(snap.mcp_groups[0].cpu_jiffies)
+
     def test_provider_and_mcp_detection(self) -> None:
         codex = process(10, 1, "codex")
         mcp = process(11, 10, "node", "node /pkg/chrome-devtools-mcp/index.js")
@@ -150,32 +168,59 @@ class CpuRateTests(unittest.TestCase):
             root_pid=20, session_root_pid=10, provider="claude", project="demo",
             root_name="node", age_seconds=80.0, cpu_jiffies=500,
         )
-        return ProcessSnapshot({}, [session], [], {}, {}, [group])
+        procs = {10: process(10, 1, "claude"), 20: process(20, 10, "node")}
+        for row in procs.values():
+            row.start_ticks = 42
+        return ProcessSnapshot(procs, [session], [], {}, {}, [group])
 
     def test_first_sample_only_stores_baseline(self) -> None:
         snap = self.snapshot()
         stored = apply_cpu_rates(snap, {}, now=1000.0, clock_ticks=100)
-        self.assertEqual(snap.sessions[0].cpu_percent, 0.0)
-        self.assertEqual(stored["10"], {"jiffies": 2000, "age": 100.0, "at": 1000.0})
+        self.assertIsNone(snap.sessions[0].cpu_percent)
+        self.assertIsNone(snap.mcp_groups[0].cpu_percent)
+        self.assertEqual(stored["10"], {"jiffies": 2000, "id": snap.sessions[0].session_id, "age": 100.0, "at": 1000.0})
         self.assertIn("mcp:20", stored)
 
     def test_rate_from_jiffies_delta(self) -> None:
         snap = self.snapshot()
-        previous = {"10": {"jiffies": 1900, "age": 90.0, "at": 990.0}}
+        previous = apply_cpu_rates(snap, {}, now=990.0, clock_ticks=100)
+        snap.sessions[0].cpu_jiffies += 100
         apply_cpu_rates(snap, previous, now=1000.0, clock_ticks=100)
-        # 100 jiffies / 100 ticks / 10s = 10%
         self.assertAlmostEqual(snap.sessions[0].cpu_percent, 10.0)
+        self.assertEqual(snap.mcp_groups[0].cpu_percent, 0.0)
+
+    def test_cpu_baseline_does_not_bridge_gaps_or_missing_counters(self) -> None:
+        snap = self.snapshot()
+        previous = apply_cpu_rates(snap, {}, now=900, clock_ticks=100)
+        after_gap = apply_cpu_rates(snap, previous, now=1000, clock_ticks=100, max_interval=30)
+        self.assertIsNone(snap.sessions[0].cpu_percent)
+        snap.sessions[0].cpu_jiffies = None
+        missing = apply_cpu_rates(snap, after_gap, now=1015, clock_ticks=100, max_interval=30)
+        self.assertIsNone(snap.sessions[0].cpu_percent)
+        self.assertNotIn('10', missing)
+        snap.sessions[0].cpu_jiffies = 2300
+        recovered = apply_cpu_rates(snap, missing, now=1030, clock_ticks=100, max_interval=30)
+        self.assertIsNone(snap.sessions[0].cpu_percent)
+        apply_cpu_rates(snap, recovered, now=1045, clock_ticks=100, max_interval=30)
+        self.assertEqual(snap.sessions[0].cpu_percent, 0.0)
+        del snap.processes[10]
+        apply_cpu_rates(snap, recovered, now=1050, clock_ticks=100, max_interval=30)
+        self.assertFalse(snap.sessions[0].session_id)
+        self.assertIsNone(snap.sessions[0].cpu_percent)
 
     def test_pid_reuse_never_inherits_counters(self) -> None:
         snap = self.snapshot()
-        # 같은 PID지만 age가 불연속(재사용된 PID) — 비율 0
-        previous = {"10": {"jiffies": 1900, "age": 9999.0, "at": 990.0}}
+        previous = apply_cpu_rates(snap, {}, now=990.0, clock_ticks=100)
+        snap.processes[10].start_ticks += 1
+        snap.sessions[0].cpu_jiffies += 100
+        snap.mcp_groups[0].cpu_jiffies = 0
         apply_cpu_rates(snap, previous, now=1000.0, clock_ticks=100)
-        self.assertEqual(snap.sessions[0].cpu_percent, 0.0)
-        # jiffies가 줄어도(카운터 리셋) 0
-        previous = {"10": {"jiffies": 9999, "age": 90.0, "at": 990.0}}
-        apply_cpu_rates(snap, previous, now=1000.0, clock_ticks=100)
-        self.assertEqual(snap.sessions[0].cpu_percent, 0.0)
+        self.assertIsNone(snap.sessions[0].cpu_percent)
+        self.assertIsNone(snap.mcp_groups[0].cpu_percent)
+        with patch("wsl_resource_guard.identity.boot_id", return_value="different-boot"):
+            snap.processes[10].start_ticks -= 1
+            apply_cpu_rates(snap, previous, now=1000.0, clock_ticks=100)
+            self.assertIsNone(snap.sessions[0].cpu_percent)
 
 
 class JudgmentTests(unittest.TestCase):

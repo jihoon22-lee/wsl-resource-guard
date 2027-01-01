@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import http.client
 import json
 import math
@@ -878,6 +879,9 @@ class Controller:
                 paseo_invocation = self._paseo_invocation
             if health and health.get('url') == entry.get('url'):
                 row['health'] = _http_health(health, runtime)
+            if runtime:
+                # Distinguish restarts even when memory never fell between samples.
+                row['generation'] = hashlib.sha256(json.dumps(runtime).encode()).hexdigest()[:24]
             if entry['kind'] == 'systemd' and entry['target'] == paseo.UNIT:
                 row.pop('health', None)
                 if row['state'] == 'active':
@@ -1396,7 +1400,9 @@ class Controller:
         if not values:
             return
         from .storage import ControllerDB
-        ControllerDB(self.registry.parent).append_service_memory(time.time(), values, retention_days)
+        generations = {row['id']: row['generation'] for row in rows if row.get('generation')}
+        ControllerDB(self.registry.parent).append_service_memory(
+            time.time(), values, retention_days, generations=generations)
         with self._state_lock:
             self._leaks_cache = None
             self._leaks_at = 0.0
@@ -1432,27 +1438,14 @@ class Controller:
                 if self._leaks_cache is not None and time.monotonic() - self._leaks_at < 60:
                     return list(self._leaks_cache)
         records = self.service_memory_history(window)
-        if len(records) < 180:
-            leaks: list[dict] = []
-        else:
-            span = records[-1]['timestamp'] - records[0]['timestamp']
-            if span < 3 * 3600:
-                leaks = []
-            else:
-                names = {s['id']: s['name'] for s in self.load()['services']}
-                leaks = []
-                for sid in sorted({sid for r in records for sid in r['services']}):
-                    series = [r['services'].get(sid) for r in records]
-                    series = [v for v in series if isinstance(v, (int, float))]
-                    if len(series) < 180:
-                        continue
-                    first, last = series[0], series[-1]
-                    steps_up = sum(1 for a, b in zip(series, series[1:]) if b >= a)
-                    if (last - first >= 512 * 2**20 and last >= first * 1.3
-                            and steps_up / (len(series) - 1) >= 0.6):
-                        leaks.append({'id': sid, 'name': names.get(sid, sid),
-                                      'from_bytes': first, 'to_bytes': last,
-                                      'hours': round(span / 3600, 1)})
+        from .trends import service_growth
+        leaks = []
+        if len(records) >= 180:
+            names = {s['id']: s['name'] for s in self.load()['services']}
+            for sid in sorted(records[-1]['services']):
+                growth = service_growth(records, sid)
+                if growth:
+                    leaks.append({'id': sid, 'name': names.get(sid, sid), **growth})
         if window == 360:
             with self._state_lock:
                 self._leaks_cache = list(leaks)
@@ -1599,7 +1592,7 @@ class Controller:
             state = self._owner_context()['state']
             snapshot = build_snapshot(settings.project_roots, uid=owner.pw_uid)
             apply_cpu_rates(snapshot, state.get('cpu_jiffies', {}), time.time(),
-                            os.sysconf('SC_CLK_TCK'))
+                            os.sysconf('SC_CLK_TCK'), max_interval=2 * settings.interval_seconds)
             metrics = state.get('metrics') or read_system_metrics().to_dict()
             top_other = sorted(
                 (p for pid, p in snapshot.processes.items()
@@ -1629,6 +1622,7 @@ class Controller:
                                      'swap_kib': p.swap_kib, 'age_seconds': p.age_seconds}
                                     for p in top_other],
                       'leaks': self.service_memory_leaks(),
+                      'process_trends': state.get('process_trends'),
                       'memory_diagnosis': state.get('memory_diagnosis'),
                       'snooze_until': self.snooze_until(),
                       'alerts': {'channels': self._owner_context()['channels'],
@@ -1696,6 +1690,8 @@ class Controller:
         """7d/14d use 30/60-minute buckets and take seconds to rebuild from
         days of JSONL; 5 minutes of reuse is invisible at that resolution."""
         from .history import HISTORY_RANGES
+        if key == '10m':
+            return 4
         return 300 if HISTORY_RANGES[key][1] >= 1800 else 60
 
     def history(self, range_key: str = '3h') -> list:
@@ -1970,6 +1966,13 @@ class Controller:
             return self.monitor(request.get('force') is True)
         if op == 'history':
             return self.history(str(request.get('range', '3h')))
+        if op == 'history-detail':
+            from .investigation import validate_detail
+            try:
+                args = validate_detail({k: v for k, v in request.items() if k != 'op'})
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+            return self._owner_read('history-detail', args)
         if op == 'alerts':
             return self.alert_episodes()
         if op == 'attribution':

@@ -79,6 +79,8 @@ jobs:
           shellcheck install-user.sh install-root.sh install-services.sh
           bash -n install-user.sh install-root.sh install-services.sh
           python tests/browser_offline.py
+          python tests/browser_investigation.py --browser chromium
+          python tests/browser_investigation.py --browser webkit
           python tests/browser_review_scenarios.py --browser chromium
           python tests/browser_review_scenarios.py --browser webkit
           python tests/browser_actionable.py --browser chromium
