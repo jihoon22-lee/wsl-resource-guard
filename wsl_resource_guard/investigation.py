@@ -46,15 +46,25 @@ def _range(conn: sqlite3.Connection, start: float, end: float, tables: set[str])
     else:
         source = raw + ' WHERE ts>=? AND ts<=?'
         params = (start, end)
+    # Find the earliest winning hour (or raw edge observation) before
+    # looking up the exact peak via the existing session_key/ts index.
     rows = conn.execute(f"""
         WITH points(k, total, peak, n, first, last) AS ({source}),
+        windows AS (
+            SELECT *, FIRST_VALUE(first) OVER (PARTITION BY k ORDER BY peak DESC, first) AS peak_start
+            FROM points
+        ),
         ranked AS (
             SELECT k, MIN(first) AS first_seen, MAX(last) AS last_seen,
                    SUM(n) AS samples, SUM(total)*1.0/NULLIF(SUM(n),0) AS mean_rss_kib,
-                   MAX(peak) AS peak_rss_kib
-            FROM points GROUP BY k ORDER BY peak_rss_kib DESC, k LIMIT ?
+                   MAX(peak) AS peak_rss_kib, MIN(peak_start) AS peak_start
+            FROM windows GROUP BY k ORDER BY peak_rss_kib DESC, k LIMIT ?
         )
-        SELECT r.*, s.root_pid, s.provider, s.project
+        SELECT r.k, r.first_seen, r.last_seen, r.samples, r.mean_rss_kib, r.peak_rss_kib,
+               s.root_pid, s.provider, s.project,
+               (SELECT ts FROM session_samples p WHERE p.session_key=r.k
+                    AND p.ts BETWEEN r.peak_start AND r.last_seen AND p.rss_kib=r.peak_rss_kib
+                    ORDER BY ts LIMIT 1) AS peak_at
         FROM ranked r JOIN session_samples s ON s.ts=r.last_seen AND s.session_key=r.k
         ORDER BY peak_rss_kib DESC, k
     """, (*params, DETAIL_LIMIT + 1)).fetchall()

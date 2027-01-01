@@ -22,6 +22,8 @@ tailscale serve status
 실패한 새 guard의 출력은 `state-restore-<id>` 복구 journal에 먼저 보존합니다.
 실패하면 코드·유닛·실행 상태의 자동 복구 결과를 확인하고 남은 수동 조치를 처리합니다.
 
+Guard 설치기의 자동 상태 복구 목록은 `history.db`와 컨트롤러의 `controller.db`를 포함하지 않습니다. 버전 전환 전에는 각 DB를 소유자 권한에 맞게 별도 보관하고, 실행 중인 SQLite는 백업 API를 사용해 일관성을 유지하세요. 복구 시에는 쓰기를 중단하고 실패한 실행이 남긴 DB도 별도 보관한 뒤 복원합니다. `recent.json`은 다시 수집하는 임시 표본입니다.
+
 구형 PSI reader로 돌아갈 때에는 새 state/history를 복구 보관본으로 먼저 보존한 뒤 업그레이드 직전 스냅샷을 복원합니다.
 null을 0으로 치환하지 않습니다. 새 기록이 보관 위치에 남아 있음을 확인합니다. 사건/전달 상태인 `incidents.json`, `delivery.json`, `scheduled-delivery.json`도 설치 복구 스냅샷에 포함됩니다. root 조치 기록 `actions.json`은 이미 수행한 종료의 증거이므로 임의로 지워 재시도하지 않습니다.
 실행 중 서비스를 둔 채 코드 디렉터리를 수동 덮어쓰거나 관련 없는 앱을 재시작하지 마세요.

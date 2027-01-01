@@ -122,7 +122,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1입니다. 이력에�
 
 - `resource_samples`는 WSL 수치, `host_memory`·`gpu_summary` 요약, 메모리 외 CPU·I/O PSI some, 표본 간격 `cadence`, 부팅 경계 `boot_ref`, Windows 수집 상태 `host_status`, 세션 수 `session_count`, 종류별 `events`와 상위 `mcp_groups` 요약(최대 64개)을 저장합니다. MCP 그룹의 필드명은 `mcp_groups_json`의 `columns`에 한 번만 기록하고 `rows`에 값을 담습니다. 표본이 재전송되어도 같은 시각의 최초 원본과 집계를 유지합니다. 디스크 용량은 `disk_samples`에 별도로 기록합니다.
 - `session_samples`의 새 키는 `id:`와 부팅 ID·UID·PID·시작 tick을 조합한 신원 해시입니다. 신원 확인 실패 시 표본마다 별도 키를 씁니다. 구형 분 단위 키는 읽을 수 있으나 세션별 직전 증감 계산에서 제외합니다. `rss_kib`, `swap_kib`, `mcp_count` 외에 `cpu_percent`, `process_count`, `mcp_rss_kib`를 기록합니다. 예전 표본에서 없는 값은 미관측입니다.
-- `session_hours`는 세션별 시간당 합·최고치·유효 표본 수·최초와 마지막 관측을 저장합니다. 온전한 시간만 합산하고 양 끝은 원본에서 읽습니다. `project_bucket_5m`은 프로젝트별 RSS, `session_rollup`은 세션별 최고치 조회용입니다.
+- `session_hours`는 세션별 시간당 합·최고치·유효 표본 수·최초와 마지막 관측을 저장합니다. 온전한 시간만 합산하고 양 끝은 원본에서 읽습니다. SQLite 트리거가 구버전 Guard로 되돌아간 동안의 원본 추가도 집계에 포함합니다. 같은 시각·세션을 교체하면 기존 집계가 무효화되어, 다음 시작 때 전체 집계를 재생성하기 전까지는 원본을 읽습니다. `project_bucket_5m`은 프로젝트별 RSS, `session_rollup`은 세션별 최고치 조회용입니다.
 - `incident_samples`는 새 조건 또는 OOM 발생 전후 최대 120초의 요약을 담습니다. 최근 표본과 같은 크기 제한에 세션 최대 64개, MCP 최대 16개입니다. 보존 기간과 최신 1,536개 한도를 함께 적용합니다. 보존 기간을 줄이거나 상한에 도달하면 오래된 표본부터 지웁니다.
 - 컨트롤러 DB의 `service_memory`는 실행 단위를 판별할 수 있으면 `generation` 해시도 저장합니다. 세대가 바뀌면 추세 계산을 새로 시작합니다.
 
@@ -131,7 +131,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1입니다. 이력에�
 `GET /api/history/detail`은 유한한 Unix 초 단위 시각으로 다음 두 요청만 받습니다. 중복 키나 추가 인자는 거부합니다.
 
 - `at` 하나를 주면 정기 이력·최근 버퍼·사건 표본 중 가장 가까운 실제 표본을 찾습니다. 허용 거리(표본 주기)를 벗어나면 `gap`, 원본이 없으면 `unavailable`입니다. `previous_at`·`next_at`으로 이웃 표본을 탐색합니다. `captures`는 인접한 사건 표본 시각입니다.
-- `start`와 `end`를 주면 양 끝을 포함한 최대 14일의 정기 표본에서 세션별 평균·최고 RSS와 관측 범위를 계산합니다. 평균은 유효 표본 수로 가중하고, 관측 범위는 최초와 마지막 관측의 차이입니다. 시점은 RSS, 구간은 최고 RSS 순으로 세션을 최대 100개까지 반환합니다. 일부만 제공할 때는 `truncated`로 알립니다.
+- `start`와 `end`를 주면 양 끝을 포함한 최대 14일의 정기 표본에서 세션별 평균·최고 RSS와 관측 범위를 계산합니다. 평균은 유효 표본 수로 가중하고, 관측 범위는 최초와 마지막 관측의 차이입니다. `peak_at`은 구간 안에서 세션 최고 RSS를 처음 관측한 Unix 시각이며 RSS가 전부 결측이면 null입니다. 시점은 RSS, 구간은 최고 RSS 순으로 세션을 최대 100개까지 반환합니다. 일부만 제공할 때는 `truncated`로 알립니다.
 
 응답에는 종료 조치용 신원이나 토큰이 없습니다. 과거 PID만으로 현재 대상에 조치할 수 없습니다.
 

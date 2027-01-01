@@ -165,6 +165,47 @@ class InvestigationTests(unittest.TestCase):
         self.assertIsNone(self.detail(at=3600 + 160 * 60)['sessions'][0]['delta_rss_kib'])
         self.assertEqual(self.detail(start=7200, end=10800)['samples'], 61)
 
+    def test_first_peak_inside_hour_and_partial_edges(self):
+        for ts, rss in ((3500, 1200), (3600, 200), (3680, 800), (3750, 800),
+                        (7100, 200), (7200, 800), (7260, 30), (7320, 1250)):
+            self.add(example(ts, rss=rss))
+        for start, end, expected in ((3501, 7260, 3680), (3500, 7260, 3500),
+                                     (3750, 7200, 3750), (3800, 7200, 7200), (3600, 7320, 7320)):
+            with self.subTest(start=start, end=end):
+                row, = self.detail(start=start, end=end)['sessions']
+                self.assertEqual(row['peak_at'], expected)
+                self.assertEqual(self.detail(at=row['peak_at'])['sessions'][0]['rss_kib'], row['peak_rss_kib'])
+        self.add(example(7400, rss=None))
+        missing, = self.detail(start=7400, end=7460)['sessions']
+        self.assertIsNone(missing['peak_at'])
+        self.assertIsNone(missing['peak_rss_kib'])
+
+    def test_older_writer_adds_and_replaces_samples_after_upgrade(self):
+        self.add(example(3600))
+        conn = sqlite3.connect(self.db.path)
+        self.addCleanup(conn.close)
+        # v0.5.1 writes the raw session table, without knowing about session_hours.
+        insert = """INSERT OR REPLACE INTO session_samples
+                    (ts, session_key, provider, root_pid, project, rss_kib, projects_json)
+                    VALUES(?, 'codex:12:3600', 'codex', 12, 'old', ?, '[]')"""
+        with conn:
+            for ts, rss in [(3660, 900), (3720, 1100)]:
+                conn.execute("""INSERT INTO resource_samples
+                    (ts, severity, reasons_json, observations_json, pending_json)
+                    VALUES(?, 'normal', '[]', '[]', '[]')""", (ts,))
+                conn.execute(insert, (ts, rss))
+        def legacy():
+            result = self.detail(start=3600, end=7200)
+            return next(row for row in result['sessions'] if row['project'] == 'old')
+        self.assertEqual((legacy()['samples'], legacy()['peak_at']), (2, 3720))
+        with conn:
+            conn.execute(insert, (3720, 800))
+        self.assertEqual((legacy()['samples'], legacy()['peak_at']), (2, 3660))
+        OwnerHistoryDB._ready_paths.clear()
+        self.add(example(3780))
+        self.assertEqual((legacy()['samples'], legacy()['mean_rss_kib']), (2, 850))
+        self.assertIsNotNone(conn.execute("SELECT 1 FROM meta WHERE key='session_hours'").fetchone())
+
     def test_legacy_read_then_writer_migration(self):
         row = example(120)
         for field in ('session_id', 'cpu_percent', 'process_count', 'mcp_rss_kib'):
@@ -173,6 +214,8 @@ class InvestigationTests(unittest.TestCase):
         conn = sqlite3.connect(self.db.path)
         conn.execute("DELETE FROM meta WHERE key='session_hours'")
         conn.execute('DROP TABLE incident_samples')
+        conn.execute('DROP TRIGGER rollup_session_hour')
+        conn.execute('DROP TRIGGER invalidate_replaced_hour')
         conn.execute('DROP TABLE session_hours')
         for key in ('cpu_percent', 'process_count', 'mcp_rss_kib'):
             conn.execute(f'ALTER TABLE session_samples DROP COLUMN {key}')
@@ -184,6 +227,7 @@ class InvestigationTests(unittest.TestCase):
         before = self.db.path.stat().st_mtime_ns
         result = self.detail(at=120)
         self.assertIsNone(result['mcp_groups'])
+        self.assertEqual(self.detail(start=30, end=9000)['sessions'][0]['peak_at'], 120)
         self.assertIsNone(result['sessions'][0]['cpu_percent'])
         self.assertEqual(result['sessions'][0]['identity_quality'], 'legacy')
         self.assertEqual(self.db.query_chart(0, 300)[0]['samples'], 1)

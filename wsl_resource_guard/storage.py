@@ -273,7 +273,8 @@ class OwnerHistoryDB:
         self._import_legacy_if_needed(conn)
         self._backfill_rollups_if_needed(conn)
         if not conn.execute("SELECT 1 FROM meta WHERE key='session_hours'").fetchone():
-            conn.execute("""INSERT OR REPLACE INTO session_hours
+            conn.execute("DELETE FROM session_hours")
+            conn.execute("""INSERT INTO session_hours
                 SELECT CAST(ts / 3600 AS INTEGER), session_key, SUM(rss_kib), MAX(rss_kib),
                        COUNT(rss_kib), MIN(ts), MAX(ts)
                 FROM session_samples GROUP BY 1, 2""")
@@ -359,6 +360,28 @@ class OwnerHistoryDB:
                 last_seen REAL NOT NULL,
                 PRIMARY KEY (hour, session_key)
             ) WITHOUT ROWID;
+            -- Old Guard versions also write session_samples during rollback.
+            -- Keep the derived row in the same transaction regardless of writer.
+            -- Replacements from old writers can lower a peak. Fall back to
+            -- raw rows until the next writer startup rebuilds the summary.
+            CREATE TRIGGER IF NOT EXISTS invalidate_replaced_hour BEFORE INSERT ON session_samples
+            WHEN EXISTS(SELECT 1 FROM session_samples WHERE ts=NEW.ts AND session_key=NEW.session_key)
+            BEGIN
+                DELETE FROM meta WHERE key='session_hours';
+            END;
+            CREATE TRIGGER IF NOT EXISTS rollup_session_hour AFTER INSERT ON session_samples
+            BEGIN
+                INSERT INTO session_hours VALUES (
+                    CAST(NEW.ts / 3600 AS INTEGER), NEW.session_key, NEW.rss_kib,
+                    NEW.rss_kib, NEW.rss_kib IS NOT NULL, NEW.ts, NEW.ts)
+                ON CONFLICT(hour, session_key) DO UPDATE SET
+                    sum_rss_kib=COALESCE(sum_rss_kib,0)+COALESCE(excluded.sum_rss_kib,0),
+                    peak_rss_kib=COALESCE(MAX(peak_rss_kib,excluded.peak_rss_kib),
+                                          peak_rss_kib,excluded.peak_rss_kib),
+                    samples=samples+excluded.samples,
+                    first_seen=MIN(first_seen,excluded.first_seen),
+                    last_seen=MAX(last_seen,excluded.last_seen);
+            END;
             CREATE TABLE IF NOT EXISTS incident_samples (
                 ts REAL PRIMARY KEY, frame TEXT NOT NULL
             ) WITHOUT ROWID;
@@ -528,15 +551,6 @@ class OwnerHistoryDB:
                     _finite_int(session.get('mcp_rss_kib')),
                 ),
             )
-            conn.execute("""INSERT INTO session_hours VALUES(?,?,?,?,?,?,?)
-                ON CONFLICT(hour,session_key) DO UPDATE SET
-                    sum_rss_kib=COALESCE(sum_rss_kib,0)+COALESCE(excluded.sum_rss_kib,0),
-                    peak_rss_kib=MAX(COALESCE(peak_rss_kib,excluded.peak_rss_kib),
-                                     COALESCE(excluded.peak_rss_kib,peak_rss_kib)),
-                    samples=samples+excluded.samples,
-                    first_seen=MIN(first_seen,excluded.first_seen),
-                    last_seen=MAX(last_seen,excluded.last_seen)""",
-                (int(ts // 3600), key, rss_kib, rss_kib, int(rss_kib is not None), ts, ts))
             conn.execute(
                 """INSERT INTO session_rollup (
                     session_key, provider, root_pid, root_name, project,

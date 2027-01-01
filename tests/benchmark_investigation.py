@@ -102,6 +102,7 @@ def benchmark():
                         else:
                             assert body['samples'] == count - int(i != 0) and body['truncated']
                             assert body['sessions'][0]['peak_rss_kib'] == sessions * 40960 + count - 1
+                            assert body['sessions'][0]['peak_at'] == base + (count - 1) * 60
                         if i:
                             timings[key].append(elapsed)
         finally:
