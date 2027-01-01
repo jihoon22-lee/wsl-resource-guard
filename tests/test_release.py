@@ -59,7 +59,7 @@ class ReleaseMetadataTests(unittest.TestCase):
 
 
 class ReleaseDocumentationTests(unittest.TestCase):
-    def archive(self, folder, files):
+    def archive(self, folder, files, *, source=None):
         files = {'pyproject.toml': '[project]\nname="wsl-resource-guard"\nversion="0.1.0"\n',
                  'bin/wrg': 'print("fixture CLI")\n', **files}
         manifest = {'schema': 1, 'version': '0.1.0', 'commit': 'a' * 40,
@@ -69,6 +69,9 @@ class ReleaseDocumentationTests(unittest.TestCase):
         with tarfile.open(path, 'w:gz') as tar:
             for name, text in files.items():
                 payload = text.encode()
+                if source is not None:
+                    (source / name).parent.mkdir(parents=True, exist_ok=True)
+                    (source / name).write_bytes(payload)
                 member = tarfile.TarInfo('wsl-resource-guard-0.1.0/' + name)
                 member.size = len(payload)
                 tar.addfile(member, io.BytesIO(payload))
@@ -89,6 +92,42 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 'docs/paseo.md': '[home](../README.md) [encoded](a%20b.md?download=1)\n',
                 'docs/a b.md': '# Here\n'})
             release.verify(archive)
+
+    def dashboard(self):
+        return {
+            'frontend/package.json': '{}',
+            release.DIST + 'index.html': '<script src="/assets/app-1.js"></script><link href="/assets/index-2.css">',
+            release.DIST + 'app-1.js': 'console.log(1)',
+            release.DIST + 'index-2.css': 'body {}',
+        }
+
+    def test_packaged_dashboard_is_installable_without_modifying_the_source(self):
+        from wsl_resource_guard.service_install import package_payload
+        with tempfile.TemporaryDirectory() as folder:
+            files = self.dashboard()
+            source = Path(folder) / 'unpacked'
+            release.verify(self.archive(folder, files, source=source))
+            web = package_payload(source, include_web=True)
+            self.assertEqual(web['web/dist/app-1.js'], files[release.DIST + 'app-1.js'].encode())
+            self.assertEqual(json.loads(web['BUILD.json'])['commit'], 'a' * 40)
+            self.assertNotIn('web/dist/index.html', package_payload(source))
+            (source / release.DIST / 'app-1.js').write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                package_payload(source, include_web=True)
+
+    def test_manifest_alone_cannot_hide_missing_or_unexpected_dashboard_files(self):
+        for name in ('index.html', 'app-1.js', 'index-2.css', 'local.env'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                files = self.dashboard()
+                if name == 'local.env':
+                    files[release.DIST + name] = 'unexpected'
+                else:
+                    del files[release.DIST + name]
+                with self.assertRaisesRegex(ValueError, '(?i)dashboard'):
+                    release.verify(self.archive(folder, files))
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, 'Missing dashboard'):
+                release.verify(self.archive(folder, {'frontend/package.json': '{}'}))
 
     def test_manifest_valid_archive_with_missing_relative_target_is_rejected(self):
         for link in ('[Paseo](docs/paseo.md)', '[Paseo][guide]\n[guide]: docs/paseo.md',

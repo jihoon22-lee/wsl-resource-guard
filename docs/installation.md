@@ -4,12 +4,14 @@
 
 - Ubuntu on WSL2, systemd 및 cgroup v2 활성화, Python 3.11 이상
 - 사용자 guard: 사용자 systemd 세션과 `~/.local/bin` PATH
-- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능. 소스에서 설치 시 프론트엔드 빌드에 Node 20+·pnpm 필요(`install-services.sh`가 `wsl_resource_guard/web/dist/`가 없으면 자동 빌드)
+- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능. 0.5.2부터 공식 릴리스에는 빌드한 대시보드가 들어 있어 설치할 때 Node가 필요하지 않습니다. Git 체크아웃에서 직접 빌드할 때는 Node 20.19 이상과 pnpm을 사용하세요. 검증 환경은 Node 24와 pnpm 9.15.9입니다.
 - Windows 관측: 선택적 Windows 동반 Go 에이전트(`windows-agent/install-windows.ps1`) 또는 WSL Windows interop·PowerShell. Docker는 선택 사항
 - Web Push: **시스템 Python**의 cryptography (`sudo apt install python3-cryptography`). 웹 가상환경에만 설치해서는 충분하지 않음
 
 배포본의 SHA256SUMS를 확인하고 프로젝트 전용 tar.gz를 풉니다. 체크섬은 파일 손상 확인이며 별도의 배포자 서명은 아닙니다.
 GitHub 자동 생성 Source code 압축파일에는 프로젝트 릴리스 메타데이터가 없을 수 있습니다.
+공식 압축본은 새 디렉터리에 풀고 그대로 설치하세요. 설치기가 `SOURCE.json`과 대시보드를 포함한 전체 파일 목록을 대조합니다. 압축을 푼 디렉터리에서 별도로 패키지를 설치하거나 파일을 추가하면 검증에 실패합니다.
+Git 체크아웃에서 업데이트할 때는 `(cd frontend && pnpm install --frozen-lockfile && pnpm build)`로 같은 커밋의 화면을 먼저 빌드하세요. 기존 `web/dist/index.html`이 있으면 설치기가 자동으로 다시 빌드하지 않습니다.
 
 ## 설치 유형
 

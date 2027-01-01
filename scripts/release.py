@@ -1,4 +1,4 @@
-"""Build deterministic, allowlisted source releases and verify their contents."""
+"""Build deterministic releases with source and a ready-to-install dashboard."""
 from __future__ import annotations
 import argparse
 import gzip
@@ -28,10 +28,63 @@ PREFIXES = ('bin/', 'wsl_resource_guard/', 'config/', 'packaging/', 'tests/', 's
 DOCS = {'docs/installation.md', 'docs/usage.md', 'docs/configuration.md',
         'docs/architecture.md', 'docs/operations.md', 'docs/paseo.md',
         'docs/roadmap.md', 'docs/data-formats.md'}
+DIST = 'wsl_resource_guard/web/dist/'
 
 
 def git(*args):
     return subprocess.check_output(['git', '-C', str(ROOT), *args], text=True).strip()
+
+
+def dashboard_files(root: Path) -> dict[str, bytes]:
+    """Accept only the flat, hashed assets emitted by frontend/vite.config.ts."""
+    directory = root / DIST
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError('Missing dashboard build')
+    files = {}
+    for path in directory.iterdir():
+        if (path.is_symlink() or not path.is_file() or not re.fullmatch(
+                r'index\.html|(?:app|chunk)-[\w-]+\.js|index-[\w-]+\.css', path.name)):
+            raise ValueError('Unexpected dashboard file: ' + path.name)
+        files[path.name] = path.read_bytes()
+    html = files.get('index.html', b'').decode()
+    links = set(re.findall(r'''(?:src|href)=["']/assets/([^"']+\.(?:css|js))["']''', html))
+    if (not any(name.startswith('app-') and name.endswith('.js') for name in links)
+            or not any(name.endswith('.css') for name in links)
+            or any(not files.get(name) for name in links)):
+        raise ValueError('Dashboard entry point or referenced assets missing')
+    return {DIST + name: data for name, data in files.items()}
+
+
+def build_dashboard(content: dict[str, bytes]) -> dict[str, bytes]:
+    # Build the selected commit in isolation. Never ship a local .env, node_modules
+    # or a stale bundle from a different revision of the working tree.
+    with tempfile.TemporaryDirectory(prefix='wrg-frontend-') as directory:
+        root = Path(directory)
+        frontend = root / 'frontend'
+        for name, payload in content.items():
+            if name.startswith('frontend/'):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+        for args in (['install', '--frozen-lockfile'], ['build']):
+            subprocess.run(['pnpm', *args], cwd=frontend, check=True, stdout=sys.stderr)
+        files = dashboard_files(root)
+        # Include notices for the runtime dependencies and Vite's preload helper.
+        tree, = json.loads(subprocess.check_output(
+            ['pnpm', 'list', '--prod', '--depth', 'Infinity', '--json'], cwd=frontend))
+        pending = [tree]
+        notices = {}
+        while pending:
+            for name, package in pending.pop().get('dependencies', {}).items():
+                key = name + '@' + package['version']
+                if key not in notices:
+                    notices[key] = (Path(package['path']) / 'LICENSE').read_text().strip()
+                    pending.append(package)
+        vite = (frontend / 'node_modules/vite/LICENSE.md').read_text()
+        notices['Vite'] = vite.split('# Licenses of bundled dependencies')[0].strip()
+        files['THIRD-PARTY-NOTICES.txt'] = ''.join(
+            f'{name}\n{notices[name]}\n\n' for name in sorted(notices)).encode()
+        return files
 
 
 def build(output: Path, ref='HEAD') -> Path:
@@ -49,11 +102,12 @@ def build(output: Path, ref='HEAD') -> Path:
         content[name] = subprocess.check_output(['git', '-C', str(ROOT), 'cat-file', 'blob', oid])
         modes[name] = 0o755 if mode == '100755' else 0o644
     for required in ('pyproject.toml', 'LICENSE', 'bin/wrg', 'install-services.sh',
-                     'frontend/package.json', 'wsl_resource_guard/web/sw.js',
+                     'frontend/package.json', 'frontend/pnpm-lock.yaml', 'wsl_resource_guard/web/sw.js',
                      'windows-agent/go.mod', 'uv.lock'):
         if required not in content:
             raise ValueError('Missing archive file: ' + required)
     version = tomllib.loads(content['pyproject.toml'].decode())['project']['version']
+    content.update(build_dashboard(content))
     manifest = {'schema': 1, 'version': version, 'commit': commit,
                 'files': {name: hashlib.sha256(payload).hexdigest() for name, payload in content.items()}}
     content['SOURCE.json'] = (json.dumps(manifest, sort_keys=True, indent=2) + '\n').encode()
@@ -115,6 +169,8 @@ def verify(archive: Path):
         actual = {str(p.relative_to(source)) for p in source.rglob('*') if p.is_file()}
         if actual != set(manifest['files']) | {'SOURCE.json'}:
             raise ValueError('Archive inventory differs from manifest')
+        if 'frontend/package.json' in actual:
+            dashboard_files(source)
         verify_documentation(source)
         subprocess.run([sys.executable, str(source / 'bin/wrg'), '--help'], cwd=source,
                        check=True, stdout=subprocess.DEVNULL)

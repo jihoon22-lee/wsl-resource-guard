@@ -67,7 +67,7 @@ Dependabot은 `uv` ecosystem으로 pyproject/uv.lock을 갱신하며 Actions 갱
 
 ## 릴리스
 
-`pyproject.toml`과 `wsl_resource_guard/__init__.py`의 버전을 함께 갱신하고 `uv lock`으로 잠금 파일의 프로젝트 버전을 맞춥니다. CHANGELOG와 검증 기록도 갱신한 뒤 main에 포함된 커밋에 `v<version>` 태그를 생성합니다.
+`pyproject.toml`, `wsl_resource_guard/__init__.py`, `frontend/package.json`, `windows-agent/internal/snapshot/snapshot.go`의 버전을 함께 갱신하고 `uv lock`으로 잠금 파일의 프로젝트 버전을 맞춥니다. CHANGELOG를 갱신하고 검증 결과를 커밋 본문에 기록한 뒤 main에 포함된 커밋에 `v<version>` 태그를 생성합니다.
 태그 워크플로는 전체 테스트·공개정보·의존성·CodeQL 결과 검사를 거쳐 동일 커밋의 압축본을 게시합니다.
 실패·누락된 검사나 차단 보안 결과에서는 Release가 생성되지 않습니다. 운영 WSL 배포는 자동 실행하지 않습니다.
 
@@ -79,9 +79,9 @@ Release 워크플로의 수동 실행은 게시 없는 리허설입니다. main�
 
 ```bash
 python3 scripts/release.py build dist
-python3 scripts/release.py verify dist/wsl-resource-guard-0.3.0.tar.gz
+python3 scripts/release.py verify dist/wsl-resource-guard-0.5.2.tar.gz
 ```
 
-빌드는 Git의 커밋된 파일을 사용하므로 미커밋 변경은 배포 파일에 포함되지 않습니다.
+빌드는 Git에 커밋된 프론트엔드를 임시 디렉터리에 복원하고 `pnpm install --frozen-lockfile`과 `pnpm build`를 실행합니다. 신뢰하는 커밋에서 Node 24와 pnpm 9.15.9를 사용하세요. CI는 압축본의 대시보드가 브라우저 검사에 사용한 파일과 같은지 비교합니다. 런타임 의존성 고지는 `THIRD-PARTY-NOTICES.txt`에 포함됩니다.
 `SOURCE.json`은 버전·커밋·내용 해시이며 서명이 아닙니다. 같은 입력의 압축본 재현성과 게시 후 다운로드 체크섬을 확인합니다.
 압축본 검증은 동봉 Markdown의 상대 링크도 확인합니다. 새 문서를 링크하면 `scripts/release.py`의 허용 목록에도 포함하세요.

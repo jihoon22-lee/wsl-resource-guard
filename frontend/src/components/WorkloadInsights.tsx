@@ -23,8 +23,6 @@ export function Distribution({ entries, filter }: { entries: Usage[]; filter: (q
         <svg viewBox={`0 0 ${width} ${height}`} aria-label="메모리 분포 트리맵">
           {tiles(list, width, height).map((tile, i) => {
             const text = `${tile.label} · ${fmtGiBFromKiB(tile.rss)} · ${fmtPercent(tile.rss / total * 100)}`;
-            const fit = Math.floor((tile.width - 16) / 13);
-            const label = tile.label.length <= fit ? tile.label : tile.label.slice(0, Math.max(1, fit - 1)) + '…';
             const activate = () => { if (tile.filter) filter(tile.filter); };
             return (
               <g key={tile.id} aria-label={text} role={tile.filter ? 'button' : 'img'} tabIndex={tile.filter ? 0 : undefined}
@@ -34,8 +32,10 @@ export function Distribution({ entries, filter }: { entries: Usage[]; filter: (q
                 <title>{text}</title>
                 <rect x={tile.x + 1} y={tile.y + 1} width={Math.max(0, tile.width - 2)}
                   height={Math.max(0, tile.height - 2)} rx="5" class={`chart-area s-${i % 8}`} />
-                {fit >= 2 && tile.height >= 27 &&
-                  <text x={tile.x + 8} y={tile.y + 19}>{label}</text>}
+                {tile.width >= 42 && tile.height >= 27 &&
+                  <foreignObject x={tile.x + 8} y={tile.y + 5} width={tile.width - 16} height="19">
+                    <div class="tile-name">{tile.label}</div>
+                  </foreignObject>}
                 {tile.width >= 96 && tile.height >= 47 &&
                   <text x={tile.x + 8} y={tile.y + 37} class="mono">{fmtGiBFromKiB(tile.rss)}</text>}
               </g>

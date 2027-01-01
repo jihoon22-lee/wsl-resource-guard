@@ -473,6 +473,7 @@ export interface RangeDetail {
     duration_seconds: number;
     mean_rss_kib: number | null;
     peak_rss_kib: number | null;
+    peak_at?: number | null;
   }>;
 }
 

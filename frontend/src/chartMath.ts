@@ -1,6 +1,7 @@
 export interface PlotPoint {
   ts: number;
   value: number | null;
+  aggregation?: 'min' | 'max';
   low?: number;
   high?: number;
   start?: number;

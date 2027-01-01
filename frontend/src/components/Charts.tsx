@@ -253,9 +253,11 @@ export function TimeSeriesChart({
   if (cursor !== null && cursor >= tMin && cursor <= tMax) {
     for (const s of series) {
       const nearest = nearestPoint(s.points, cursor, tMin, tMax);
-      const stamp = nearest && Math.abs(nearest.ts - cursor) >= 1 ? ' · ' + fmtTime(nearest.ts) : '';
+      const kind = nearest?.aggregation;
+      const label = kind === 'min' ? '구간 최저 ' : kind === 'max' ? '구간 최고 ' : '';
+      const stamp = nearest && (kind || Math.abs(nearest.ts - cursor) >= 1) ? ' (' + fmtTime(nearest.ts) + ')' : '';
       hoverItems.push({ label: s.label, colorClass: s.colorClass,
-        text: nearest?.value != null ? fmt(nearest.value) + stamp : '미관측' });
+        text: nearest?.value != null ? label + fmt(nearest.value) + stamp : '미관측' });
     }
   }
 
@@ -285,7 +287,7 @@ export function TimeSeriesChart({
           <span class="chart-title">{title}</span>
           {cursor !== null && hoverItems.length > 0 ? (
             <span class="chart-readout">
-              <span class="mono muted">{fmtTime(cursor, tSpan >= 48 * 3600)}</span>
+              <span class="mono muted">{hoverTs == null ? '고정 ' : '커서 '}{fmtTime(cursor, tSpan >= 48 * 3600)}</span>
               {hoverItems.map((it) => (
                 <span class="chart-readout-item" key={it.label}>
                   <span class={`legend-dot ${it.colorClass}`} />
@@ -372,9 +374,6 @@ export function TimeSeriesChart({
                   x2={W - padR}
                   y2={y.toFixed(1)}
                 />
-                <text class={`chart-threshold-label threshold-${th.tone}`} x={W - padR - 4} y={(y - 4).toFixed(1)} text-anchor="end">
-                  {th.label}
-                </text>
               </g>
             );
           })}
@@ -420,6 +419,13 @@ export function TimeSeriesChart({
           {hoverX !== null && (
             <line class="chart-crosshair" x1={hoverX.toFixed(1)} y1={padT} x2={hoverX.toFixed(1)} y2={padT + plotH} />
           )}
+          {/* Draw the threshold labels last so the data and cursor never cover the text. */}
+          {thresholds.filter((th) => th.value >= yMin && th.value <= yMax).map((th) => (
+            <text class={`chart-threshold-label threshold-${th.tone}`} key={th.label}
+              x={W - padR - 4} y={(yOf(th.value) - 4).toFixed(1)} text-anchor="end">
+              {th.label}
+            </text>
+          ))}
         </svg>
       )}
     </div>

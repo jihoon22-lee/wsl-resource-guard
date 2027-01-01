@@ -10,6 +10,8 @@ from playwright.sync_api import expect, sync_playwright
 from browser_offline import fixtures, ORIGIN, serve, session_row, SESSION_PID
 from wsl_resource_guard.investigation import history_detail
 from wsl_resource_guard.owner_worker import OwnerData
+from wsl_resource_guard.recent import RecentSamples
+from wsl_resource_guard.config import Settings
 from wsl_resource_guard.storage import OwnerHistoryDB, _open_db
 
 
@@ -47,6 +49,15 @@ def seed(home):
                 })
     finally:
         conn.close()
+    recent = RecentSamples()
+    settings = Settings(state_dir=str(path), incident_samples_enabled=False)
+    now = int(time.time()) - 180 + .375
+    for i in range(11):
+        recent.observe(settings, {
+            'timestamp': now + 15 * i, 'severity': 'normal', 'reasons': [], 'events': [],
+            'metrics': {'mem_available_kib': 4 * 2**20, 'psi_some_avg60': 1.5},
+            'sessions': [], 'mcp_count': 0, 'mcp_rss_kib': 0, 'mcp_process_count': 0,
+        }, [])
     return path, base + 196 * 60
 
 
@@ -100,6 +111,14 @@ def check(browser, home, path, peak, mobile, screenshots):
     expect(page.locator('#chart-attribution .chart-line')).to_have_count(8)
     expect(page.locator('#history-heatmap')).to_be_visible()
     heatmap = page.locator('#history-heatmap')
+    expect(heatmap.locator('table button:enabled').first).to_be_enabled()
+    assert heatmap.evaluate("""e => {
+        const rect = e.getBoundingClientRect();
+        return [...e.querySelectorAll('table button')].every(b => {
+            const hour = b.getBoundingClientRect();
+            return hour.left >= rect.left && hour.right <= rect.right;
+        });
+    }"""), 'hours must fit without scrolling sideways'
     heatmap.get_by_role('button', name='경보 발생', exact=True).click()
     expect(heatmap.locator('button[title$="· 1건"]').first).to_be_enabled()
     heatmap.get_by_role('button', name='메모리 압력', exact=True).click()
@@ -117,10 +136,37 @@ def check(browser, home, path, peak, mobile, screenshots):
     expect(inspector.locator('tbody tr').first).to_contain_text('5.00 GiB')
     expect(inspector).to_contain_text('31.0 GiB')
     expect(inspector).to_contain_text('+100 KiB')
+    expect(page.locator('#chart-ram .chart-readout')).to_contain_text('구간 최저 2.00 GiB')
+    expect(page.locator('#chart-psi .chart-readout')).to_contain_text('구간 최고 15.0%')
+    expect(page.locator('#chart-psi')).to_contain_text('some 주의')
+    expect(page.locator('#chart-psi')).to_contain_text('full 위험')
+    expect(inspector.locator('.detail-stats')).to_contain_text('2.0% / 1.6%')
     expect(inspector.locator('a[href*="target"]')).to_have_count(0)
     inspect('moment')
     if mobile:
         assert chart.bounding_box()['y'] < inspector.bounding_box()['y'], 'selected chart hidden by panel'
+        leader = inspector.locator('.leading-session')
+        for value in ('project-0', '5.00 GiB', '+4.82 GiB'):
+            expect(leader).to_contain_text(value)
+        expect(leader).to_be_in_viewport(ratio=1)
+        # A phone with browser chrome has considerably less room than the
+        # default emulated screen. The active chart and top user must coexist.
+        for width, height in ((360, 640), (390, 664)):
+            page.set_viewport_size({'width': width, 'height': height})
+            for theme in ('light', 'dark', 'warm'):
+                page.evaluate('t => document.documentElement.dataset.theme = t', theme)
+                chart.evaluate("""el => new Promise(done => requestAnimationFrame(() => {
+                    el.closest('.chart-card').scrollIntoView({block: 'start'});
+                    requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+                }))""")
+                expect(leader).to_be_in_viewport(ratio=1)
+                assert inspector.locator('.inspector-content').evaluate('el => el.scrollTop === 0')
+                assert leader.evaluate('el => el.getBoundingClientRect().bottom <= el.closest("aside").getBoundingClientRect().bottom')
+                rect = chart.bounding_box()
+                assert rect['y'] + rect['height'] <= inspector.bounding_box()['y'] + 1, (width, height, rect)
+                inspect(f'{width}-{theme}')
+        page.evaluate("document.documentElement.dataset.theme = 'light'")
+        page.set_viewport_size({'width': 390, 'height': 870})
     inspector.get_by_role('button', name='MCP', exact=True).click()
     expect(inspector).to_contain_text('demo-mcp')
     inspector.get_by_role('button', name='프로젝트', exact=True).click()
@@ -132,6 +178,8 @@ def check(browser, home, path, peak, mobile, screenshots):
     expect(inspector.locator('.detail-stats')).to_be_visible()
     page.wait_for_function("document.querySelector('#history-inspector .detail-stats')?.textContent.includes('15.0%')")
     assert queries[-1]['at'] == peak + 60
+    if mobile:
+        expect(leader).to_contain_text('project-9')
     inspector.get_by_role('button', name='실시간 복귀').click()
     expect(inspector).to_have_count(0)
     # The event in the PSI chart precedes that bucket's PSI maximum.
@@ -177,8 +225,21 @@ def check(browser, home, path, peak, mobile, screenshots):
     inspect('range')
     inspector.get_by_role('button', name='선택 구간 확대').click()
     expect(page.get_by_role('button', name='확대 초기화')).to_be_visible()
+    inspector.get_by_role('button', name='project-0 최고 RSS 5.00 GiB 시점 보기').click()
+    expect(inspector.locator('.detail-stats')).to_be_visible()
+    assert queries[-1]['at'] == peak
+    expect(inspector.locator('tbody tr').first).to_contain_text('5.00 GiB')
     page.keyboard.press('Escape')
     expect(inspector).to_have_count(0)
+    expect(page.get_by_role('button', name='확대 초기화')).to_be_visible()
+    page.get_by_role('button', name='10분', exact=True).click()
+    expect(chart.locator('.chart-band')).to_have_count(0)
+    chart.tap() if mobile else chart.click()
+    expect(inspector.locator('.detail-stats')).to_be_visible()
+    expect(page.locator('#chart-ram .chart-readout')).not_to_contain_text('구간 최저')
+    if mobile:
+        expect(inspector.locator('.leading-session')).to_contain_text('기록된 세션 없음')
+    inspector.get_by_role('button', name='실시간 복귀').click()
     page.goto(ORIGIN + '/#incident?id=' + 'a' * 32)
     page.get_by_role('link', name='당시 자원 보기 →').click()
     expect(inspector).to_contain_text('project-0')

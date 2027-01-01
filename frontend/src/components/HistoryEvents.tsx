@@ -102,7 +102,7 @@ export function HourMap({ samples, incidents, pin, countsAvailable }: {
           ))}
         </div>
       </div>
-      <div class="table-wrap"><table class="hour-grid" aria-label={alerts ? '시간당 새 사건 수' : '시간당 최고 PSI some'}>
+      <div class="hour-wrap"><table class="hour-grid" aria-label={alerts ? '시간당 새 사건 수' : '시간당 최고 PSI some'}>
         <thead><tr><th scope="col">시각</th>
           {Array.from({ length: 24 }, (_, hour) => <th key={hour} scope="col">{hour % 3 === 0 ? hour : ''}</th>)}
         </tr></thead>
@@ -113,13 +113,15 @@ export function HourMap({ samples, incidents, pin, countsAvailable }: {
               const text = `${day} ${hour}시 · ${value == null ? '미관측' : alerts ? value + '건' : fmtPercent(value)}`;
               return <td key={hour}><button type="button" title={text} aria-label={text}
                 class={value == null ? 'missing' : 'level-' + Math.ceil((value / max) * 5)}
-                disabled={!cell || value == null} onClick={() => cell && pin(cell.at)} /></td>;
+                disabled={!cell || value == null} onClick={() => cell && pin(cell.at)}>
+                <span aria-hidden="true">{String(hour).padStart(2, '0')}</span>
+              </button></td>;
             })}
           </tr>
         ))}</tbody>
       </table></div>
       <div class="hour-key small muted">
-        <span>{alerts ? '보존된 사건의 발생 시각 기준' : 'PSI some 시간별 최고치'} · 빈칸은 미관측</span>
+        <span>{alerts ? '보존된 사건의 발생 시각 기준' : 'PSI some 시간별 최고치'} · 점선은 미관측</span>
         <span>0 <i class="level-1" /><i class="level-2" /><i class="level-3" /><i class="level-4" /><i class="level-5" />
           {alerts ? max + '건' : fmtPercent(max)}</span>
       </div>

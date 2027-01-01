@@ -98,6 +98,10 @@ jobs:
           python scripts/release.py build dist-again
           cmp dist/*.tar.gz dist-again/*.tar.gz
           python scripts/release.py verify dist/*.tar.gz
+          checked=$(mktemp -d "$RUNNER_TEMP/wrg-dashboard.XXXXXX")
+          trap 'rm -rf -- "$checked"' EXIT
+          tar -xzf dist/*.tar.gz -C "$checked"
+          diff -qr wsl_resource_guard/web/dist "$checked"/*/wsl_resource_guard/web/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: checked-release-assets
@@ -117,8 +121,13 @@ jobs:
           name: checked-release-assets
           path: received
           digest-mismatch: error
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
       - name: Verify transported release without publishing
         run: |
+          corepack enable
+          corepack prepare pnpm@9.15.9 --activate
           cd received
           sha256sum -c SHA256SUMS
           cd ..
@@ -134,6 +143,12 @@ jobs:
           source_dir=$(find "$archive_root" -mindepth 1 -maxdepth 1 -type d)
           test -f "$source_dir/uv.lock"
           test ! -e "$source_dir/.git"
+          (cd "$source_dir" && python3 -B - <<'PY'
+          from pathlib import Path
+          from wsl_resource_guard.service_install import package_payload
+          assert package_payload(Path.cwd(), include_web=True)['web/dist/index.html']
+          PY
+          )
           sudo env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$source_dir" /usr/bin/python3 "$source_dir/tests/uv_install_smoke.py" --project "$source_dir"
   privilege-boundary:
     runs-on: ubuntu-24.04
