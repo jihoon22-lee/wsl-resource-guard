@@ -262,6 +262,8 @@ def _host_conditions(
         )
         floor_limit = floor + (min(0.15, floor * 0.25) if "critical.host_ram" in prev_crit and floor > 0 else 0.0)
         commit_note = f", 커밋 {commit_pct:.0f}%" if commit_pct is not None else ""
+        if commit_note and memory.get("commit_source") == "estimate":
+            commit_note += " (추정)"
         reason = f"Windows 가용 RAM {gib:.1f} GiB{whole}{commit_note}{stale}"
         if gate_passed:
             for level, limit in (("critical", crit_limit), ("warning", warn_limit)):
@@ -276,6 +278,8 @@ def _host_conditions(
                 )
     if commit_pct is not None:
         reason = f"Windows 커밋 {commit_pct:.0f}% ({used / 2**30:.1f} / {limit_bytes / 2**30:.1f} GiB){stale}"
+        if memory.get("commit_source") == "estimate":
+            reason += " (추정)"
         crit_margin = (min(2.0, max(0.5, (settings.critical_host_commit_percent - settings.warning_host_commit_percent) * 0.25))
                        if "critical.host_commit" in prev_crit and settings.critical_host_commit_percent > settings.warning_host_commit_percent > 0 else 0.0)
         for level, limit in (("critical", settings.critical_host_commit_percent - crit_margin if settings.critical_host_commit_percent > 0 else 0.0),

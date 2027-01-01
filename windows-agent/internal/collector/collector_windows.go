@@ -33,6 +33,7 @@ var (
 	procProcess32NextW           = kernel32.NewProc("Process32NextW")
 	procOpenProcess              = kernel32.NewProc("OpenProcess")
 	procGetProcessMemoryInfo     = psapi.NewProc("GetProcessMemoryInfo")
+	procGetPerformanceInfo       = psapi.NewProc("GetPerformanceInfo")
 	procRegOpenKeyExW            = advapi32.NewProc("RegOpenKeyExW")
 	procRegEnumKeyExW            = advapi32.NewProc("RegEnumKeyExW")
 	procRegQueryValueExW         = advapi32.NewProc("RegQueryValueExW")
@@ -67,6 +68,23 @@ type memoryStatusEx struct {
 	TotalVirtual         uint64
 	AvailVirtual         uint64
 	AvailExtendedVirtual uint64
+}
+
+// PERFORMANCE_INFORMATION uses SIZE_T for all page counts and PageSize.
+type performanceInformation struct {
+	Size                                               uint32
+	CommitTotal, CommitLimit, CommitPeak               uintptr
+	PhysicalTotal, PhysicalAvailable, SystemCache      uintptr
+	KernelTotal, KernelPaged, KernelNonpaged, PageSize uintptr
+	HandleCount, ProcessCount, ThreadCount             uint32
+}
+
+func collectCommit(mem *snapshot.MemoryInfo) {
+	var pi performanceInformation
+	pi.Size = uint32(unsafe.Sizeof(pi))
+	if ok, _, _ := procGetPerformanceInfo.Call(uintptr(unsafe.Pointer(&pi)), uintptr(pi.Size)); ok != 0 {
+		setCommit(mem, uint64(pi.CommitTotal), uint64(pi.CommitLimit), uint64(pi.CommitPeak), uint64(pi.PageSize))
+	}
 }
 
 type systemInfo struct {
@@ -184,6 +202,8 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 	}
 
 	// 1. Memory + boot time via native Win32 GlobalMemoryStatusEx & GetTickCount64
+	p.Memory = &snapshot.MemoryInfo{}
+	collectCommit(p.Memory)
 	var ms memoryStatusEx
 	ms.Length = uint32(unsafe.Sizeof(ms))
 	if r, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms))); r != 0 {
@@ -199,36 +219,11 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 			FreeKB:  snapshot.U64Ptr(freeKB),
 			Boot:    bootStr,
 		}
-		var committed uint64
-		if ms.TotalPageFile >= ms.AvailPageFile {
-			committed = ms.TotalPageFile - ms.AvailPageFile
-		}
-		p.Memory = &snapshot.MemoryInfo{
-			Available:   snapshot.U64Ptr(ms.AvailPhys),
-			Committed:   snapshot.U64Ptr(committed),
-			CommitLimit: snapshot.U64Ptr(ms.TotalPageFile),
-		}
-		// Prefer exact kernel pagefile metrics (including PeakMB); fall back to GlobalMemoryStatusEx estimate.
-		if pf, ok := collectPagefileNT(); ok && len(pf) > 0 {
-			p.Pagefile = pf
-		} else if ms.TotalPageFile > ms.TotalPhys {
-			allocMB := (ms.TotalPageFile - ms.TotalPhys) / (1024 * 1024)
-			var usedMB uint64
-			physUsed := uint64(0)
-			if ms.TotalPhys > ms.AvailPhys {
-				physUsed = ms.TotalPhys - ms.AvailPhys
-			}
-			if committed > physUsed {
-				usedMB = (committed - physUsed) / (1024 * 1024)
-				if usedMB > allocMB {
-					usedMB = allocMB
-				}
-			}
-			p.Pagefile = []snapshot.PagefileInfo{{
-				AllocatedMB: snapshot.U64Ptr(allocMB),
-				UsedMB:      snapshot.U64Ptr(usedMB),
-			}}
-		}
+		p.Memory.Available = snapshot.U64Ptr(ms.AvailPhys)
+	}
+	// Process commit headroom cannot be used to infer system pagefile use.
+	if pf, ok := collectPagefileNT(); ok {
+		p.Pagefile = pf
 	}
 
 	// 2. Fixed volumes via GetLogicalDrives + GetDriveTypeW + GetDiskFreeSpaceExW
@@ -263,7 +258,7 @@ func Collect(ctx context.Context, slow *CachedSlow) (*snapshot.Payload, error) {
 		}
 	}
 
-	// 3. Processes (vmmem* + Top 8 by WorkingSet).
+	// 3. Processes (vmmem* + Top 8 by private working set, WS on Toolhelp).
 	// Uses NtQuerySystemInformation(SystemProcessInformation) so SYSTEM/PPL processes
 	// like vmmemWSL are observed without OpenProcess ACCESS_DENIED; falls back to Toolhelp32.
 	if vmmems, top, ok := collectProcessesNT(); ok {
@@ -393,6 +388,24 @@ func collectPagefileNT() ([]snapshot.PagefileInfo, bool) {
 }
 
 func collectProcessesNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
+	vmmems, all, ok := processRowsNT()
+	if !ok {
+		return nil, nil, false
+	}
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i].PrivateWS, all[j].PrivateWS
+		if a == nil || b == nil {
+			return a != nil
+		}
+		if *a == *b {
+			return *all[i].WS > *all[j].WS
+		}
+		return *a > *b
+	})
+	return vmmems, all[:min(8, len(all))], true
+}
+
+func processRowsNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
 	// Only valid on 64-bit Windows where SYSTEM_PROCESS_INFORMATION matches Win64 layout.
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		return nil, nil, false
@@ -401,12 +414,8 @@ func collectProcessesNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
 	if !ok || len(buf) < int(unsafe.Sizeof(systemProcessInfo{})) {
 		return nil, nil, false
 	}
-	type procMem struct {
-		name string
-		ws   uint64
-	}
 	var vmmems []snapshot.VmmemProc
-	var all []procMem
+	var all []snapshot.TopProc
 	hdrSize := int(unsafe.Sizeof(systemProcessInfo{}))
 	bufStart := uintptr(unsafe.Pointer(&buf[0]))
 	bufEnd := bufStart + uintptr(len(buf))
@@ -428,7 +437,11 @@ func collectProcessesNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
 							Private: snapshot.U64Ptr(priv),
 						})
 					}
-					all = append(all, procMem{name: name, ws: ws})
+					row := snapshot.TopProc{Name: name, WS: snapshot.U64Ptr(ws)}
+					if spi.WorkingSetPrivateSize >= 0 {
+						row.PrivateWS = snapshot.U64Ptr(uint64(spi.WorkingSetPrivateSize))
+					}
+					all = append(all, row)
 				}
 			}
 		}
@@ -442,19 +455,7 @@ func collectProcessesNT() ([]snapshot.VmmemProc, []snapshot.TopProc, bool) {
 		offset = next
 	}
 	runtime.KeepAlive(buf)
-	if len(all) == 0 {
-		return nil, nil, false
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].ws > all[j].ws })
-	limit := 8
-	if len(all) < limit {
-		limit = len(all)
-	}
-	top := make([]snapshot.TopProc, 0, limit)
-	for i := 0; i < limit; i++ {
-		top = append(top, snapshot.TopProc{Name: all[i].name, WS: snapshot.U64Ptr(all[i].ws)})
-	}
-	return vmmems, top, true
+	return vmmems, all, len(all) > 0
 }
 
 func collectProcessesToolhelp() ([]snapshot.VmmemProc, []snapshot.TopProc) {

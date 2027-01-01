@@ -204,12 +204,23 @@ def normalize(raw: dict) -> dict:
     except ValueError:
         boot_at = None
     available = _count(perf.get('available'))
+    committed, limit = _count(perf.get('committed')), _count(perf.get('commit_limit'))
+    source = None
+    if committed is not None and limit:
+        if perf.get('commit_source') == 'performance_info':
+            source = 'performance_info'
+        elif raw.get('source') == 'windows-agent' or 'agent_version' in raw:
+            source = 'estimate'  # previous agents used process-limited GlobalMemoryStatusEx
+        else:
+            source = 'cim'
     return {
         'memory': {
             'total_bytes': _count(system.get('total_kb'), scale=1024),
             'available_bytes': available if available is not None else _count(system.get('free_kb'), scale=1024),
-            'commit_used_bytes': _count(perf.get('committed')),
-            'commit_limit_bytes': _count(perf.get('commit_limit')),
+            'commit_used_bytes': committed,
+            'commit_limit_bytes': limit,
+            'commit_peak_bytes': _count(perf.get('commit_peak')) if source == 'performance_info' else None,
+            'commit_source': source,
             'pagefile_allocated_bytes': paging['allocated_mb'],
             'pagefile_used_bytes': paging['used_mb'],
             'pagefile_peak_bytes': paging['peak_mb'],
@@ -223,7 +234,8 @@ def normalize(raw: dict) -> dict:
                     if re.fullmatch(r'[A-Za-z]:', str(row.get('id', ''))) and _count(row.get('total'))],
         'distros': parse_distros(raw.get('wsl_list'), raw.get('lxss')),
         'wslconfig': parse_wslconfig(raw.get('wslconfig')),
-        'processes': [{'name': _text(row.get('name'), 64), 'working_set_bytes': _count(row.get('ws'))}
+        'processes': [{'name': _text(row.get('name'), 64), 'working_set_bytes': _count(row.get('ws')),
+                       'private_working_set_bytes': _count(row.get('private_ws'))}
                       for row in _rows(raw.get('top'))[:8] if _count(row.get('ws')) is not None],
         'windows': {'build': _text(system.get('build'), 16), 'boot_at': boot_at},
     }

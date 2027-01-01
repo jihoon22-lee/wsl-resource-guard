@@ -102,7 +102,12 @@ def _host_lines(host: dict) -> list[str]:
     if memory.get("available_bytes") is not None and memory.get("total_bytes"):
         lines.append(f"Windows 가용 RAM   {gib(memory['available_bytes'])} / {gib(memory['total_bytes'])}")
     if memory.get("commit_used_bytes") is not None and memory.get("commit_limit_bytes"):
-        lines.append(f"Windows 커밋      {gib(memory['commit_used_bytes'])} / {gib(memory['commit_limit_bytes'])}")
+        note = " (추정)" if memory.get("commit_source") == "estimate" else ""
+        if memory.get("commit_peak_bytes") is not None:
+            note += f" · 부팅 후 최고 {gib(memory['commit_peak_bytes'])}"
+        lines.append(f"Windows 커밋      {gib(memory['commit_used_bytes'])} / {gib(memory['commit_limit_bytes'])}{note}")
+    else:
+        lines.append("Windows 커밋      미관측")
     if host.get("status") != "ok":
         observed = datetime.fromtimestamp(host["observed_at"]).astimezone()
         lines.append(f"Windows 호스트     마지막 관측 {observed:%H:%M:%S} · 현재 조회 불가: {host.get('error', '')}")

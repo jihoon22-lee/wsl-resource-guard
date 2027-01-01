@@ -19,9 +19,11 @@ type OSInfo struct {
 }
 
 type MemoryInfo struct {
-	Available   *uint64 `json:"available"`
-	Committed   *uint64 `json:"committed"`
-	CommitLimit *uint64 `json:"commit_limit"`
+	Available    *uint64 `json:"available"`
+	Committed    *uint64 `json:"committed"`
+	CommitLimit  *uint64 `json:"commit_limit"`
+	CommitPeak   *uint64 `json:"commit_peak"`
+	CommitSource string  `json:"commit_source,omitempty"`
 }
 
 type PagefileInfo struct {
@@ -37,8 +39,9 @@ type VmmemProc struct {
 }
 
 type TopProc struct {
-	Name string  `json:"name"`
-	WS   *uint64 `json:"ws"`
+	Name      string  `json:"name"`
+	WS        *uint64 `json:"ws"`
+	PrivateWS *uint64 `json:"private_ws,omitempty"`
 }
 
 type VolumeInfo struct {
@@ -54,11 +57,11 @@ type LxssEntry struct {
 }
 
 type GPUDevice struct {
-	Name            string   `json:"name"`
-	UtilPercent     *float64 `json:"util_percent"`
-	MemoryUsedMiB   *float64 `json:"memory_used_mib"`
-	MemoryTotalMiB  *float64 `json:"memory_total_mib"`
-	TemperatureC    *float64 `json:"temperature_c"`
+	Name           string   `json:"name"`
+	UtilPercent    *float64 `json:"util_percent"`
+	MemoryUsedMiB  *float64 `json:"memory_used_mib"`
+	MemoryTotalMiB *float64 `json:"memory_total_mib"`
+	TemperatureC   *float64 `json:"temperature_c"`
 }
 
 type GPUSnapshot struct {

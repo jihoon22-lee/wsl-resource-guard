@@ -6,7 +6,23 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jihoon22-lee/wsl-resource-guard/windows-agent/internal/snapshot"
 )
+
+func TestCommitConversion(t *testing.T) {
+	var mem snapshot.MemoryInfo
+	setCommit(&mem, 3, 100, 21, 0)
+	setCommit(&mem, 3, 0, 21, 4096)
+	setCommit(&mem, 3, ^uint64(0), 21, 4096)
+	if mem.Committed != nil || mem.CommitLimit != nil || mem.CommitPeak != nil {
+		t.Fatal("invalid performance counters must be missing")
+	}
+	setCommit(&mem, 3, 100, 21, 16384)
+	if *mem.Committed != 3*16384 || *mem.CommitLimit != 100*16384 || *mem.CommitPeak != 21*16384 || mem.CommitSource != "performance_info" {
+		t.Fatalf("unexpected page conversion: %+v", mem)
+	}
+}
 
 func TestGPUNumber(t *testing.T) {
 	for _, field := range []string{"NaN", "inf", "-Infinity", "1e999", "N/A", ""} {
