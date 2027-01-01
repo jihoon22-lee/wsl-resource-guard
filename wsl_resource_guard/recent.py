@@ -20,11 +20,12 @@ def compact_frame(record: dict, interval: int) -> str:
     metrics = record['metrics']
     item = {
         'timestamp': record['timestamp'], 'severity': record['severity'], 'cadence': interval,
+        'boot_ref': record.get('boot_ref'),
         'events': [{'kind': kind, 'at': record['timestamp']} for kind in record['events']],
         'metrics': {k: metrics.get(k) for k in (
             'mem_available_kib', 'mem_total_kib', 'swap_total_kib', 'swap_free_kib',
             'swap_in_mib_per_minute', 'swap_out_mib_per_minute', 'psi_some_avg60',
-            'psi_full_avg60', 'psi_status', 'oom_kills', 'host_memory', 'gpu_summary',
+            'psi_full_avg60', 'psi_status', 'oom_kills', 'host_status', 'host_memory', 'gpu_summary',
             'vmmem_bytes', 'vmmem_observed_at', 'pressure')},
         'mcp_count': record['mcp_count'], 'mcp_rss_kib': record['mcp_rss_kib'],
         'mcp_groups': record.get('mcp_groups', [])[:16],
@@ -106,7 +107,8 @@ def recent_chart(rows: list[dict]) -> list[dict]:
     result = []
     for row in rows:
         ts = row['timestamp']
+        gap = bool(result and ts - result[-1]['timestamp'] > 2 * row['cadence'])
         result.append({k: row[k] for k in ('timestamp', 'cadence', 'metrics', 'severity', 'reasons', 'events')}
                       | {'bucket_start': ts, 'bucket_end': ts, 'samples': 1,
-                         'gap_before': bool(result and ts - result[-1]['timestamp'] > 2 * row['cadence'])})
+                         'gap_before': gap, 'gap_reason': 'interval' if gap else None})
     return result

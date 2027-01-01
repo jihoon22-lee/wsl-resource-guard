@@ -729,6 +729,8 @@ def _history_metrics(metrics: SystemMetrics) -> dict:
     host_mem, gpu_sum = _extract_host_gpu(raw)
     data = {key: value for key, value in raw.items() if key not in ("host", "gpu")}
     data["disks"] = _history_disks(data.get("disks") or [])
+    if metrics.host:
+        data['host_status'] = metrics.host.get('status')
     if host_mem:
         data["host_memory"] = host_mem
     if gpu_sum:
@@ -737,6 +739,7 @@ def _history_metrics(metrics: SystemMetrics) -> dict:
 
 
 def _history_record(metrics: SystemMetrics, snapshot: ProcessSnapshot, evaluation: Evaluation) -> dict[str, object]:
+    from .storage import MCP_FIELDS
     from .timeline import condition_kind
     return {
         "timestamp": metrics.timestamp,
@@ -746,9 +749,7 @@ def _history_record(metrics: SystemMetrics, snapshot: ProcessSnapshot, evaluatio
         "pending_reasons": evaluation.pending_reasons,
         "events": sorted({condition_kind(c['key']) for c in evaluation.conditions}),
         "mcp_groups": [
-            {key: value for key, value in g.to_dict().items()
-             if key in ('root_pid', 'session_root_pid', 'root_name', 'project', 'provider',
-                        'rss_kib', 'swap_kib', 'process_count', 'cpu_percent')}
+            {key: getattr(g, key) for key in MCP_FIELDS}
             for g in snapshot.mcp_groups[:64]
         ],
         "metrics": _history_metrics(metrics),
@@ -1083,15 +1084,19 @@ def sample(settings: Settings, persist: bool = True,
     )
     vmmem = metrics.host.get("vmmem") if isinstance(metrics.host.get("vmmem"), dict) else None
     observed, attempted = metrics.host.get("observed_at"), metrics.host.get("attempted_at")
-    if vmmem and type(observed) in (int, float) and type(vmmem.get("working_set_bytes")) is int:
+    if (metrics.host.get("status") == "ok" and vmmem and type(observed) in (int, float)
+            and type(vmmem.get("working_set_bytes")) is int):
         metrics.vmmem_bytes, metrics.vmmem_observed_at = vmmem["working_set_bytes"], float(observed)
     elif previous:
-        metrics.vmmem_bytes, metrics.vmmem_observed_at = previous.vmmem_bytes, previous.vmmem_observed_at
+        # Keep the timestamp as provenance, never count a cached working set
+        # as a new observation after a failure or when vmmem disappears.
+        metrics.vmmem_observed_at = previous.vmmem_observed_at
     metrics.vmmem_attempted_at = float(attempted) if type(attempted) in (int, float) else 0.0
 
     snapshot = build_snapshot(settings.project_roots)
     clock_ticks = os.sysconf("SC_CLK_TCK")
-    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks)
+    next_cpu = apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), metrics.timestamp, clock_ticks,
+                               max_interval=2 * settings.interval_seconds)
     sample_gap = previous is None or (
         metrics.timestamp < previous.timestamp
         or metrics.timestamp - previous.timestamp > max(1, 2 * settings.interval_seconds)
@@ -1238,9 +1243,9 @@ def record_history(
     due = metrics.timestamp - last_history >= settings.history_interval_seconds or metrics.timestamp < last_history
     if due or recent is not None:
         record = _history_record(metrics, snapshot, evaluation)
+        record['boot_ref'] = boot_id() or None
     if due:
         record['cadence'] = math.ceil(settings.history_interval_seconds / settings.interval_seconds) * settings.interval_seconds
-        record['boot_ref'] = boot_id() or None
         append_history(settings.state_path, record, settings.retention_days)
         last_history = metrics.timestamp
     if recent is not None:

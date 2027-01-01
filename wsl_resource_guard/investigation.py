@@ -10,7 +10,7 @@ import time
 
 from .history import _check_result
 from .recent import read_recent, WINDOW
-from .storage import OwnerHistoryDB, _open_db, _row_to_history_record
+from .storage import OwnerHistoryDB, _open_db, _PROJECT_SAMPLES_SQL, _row_to_history_record, unpack_groups
 
 DETAIL_LIMIT = 100
 
@@ -78,15 +78,21 @@ def _quality(key: str) -> str:
 def _from_db(conn: sqlite3.Connection, ts: float) -> dict:
     row = conn.execute('SELECT * FROM resource_samples WHERE ts=?', (ts,)).fetchone()
     frame = _row_to_history_record(row)
+    frame['boot_ref'] = row['boot_ref'] if 'boot_ref' in row.keys() else None
     frame['cadence'] = (row['cadence'] if 'cadence' in row.keys() else None) or 60
     for field in ('mcp_rss_kib', 'mcp_count', 'mcp_process_count'):
         frame[field] = row[field]
-    frame['mcp_groups'] = (json.loads(row['mcp_groups_json'])
-                           if 'mcp_groups_json' in row.keys() and row['mcp_groups_json'] else None)
+    frame['mcp_groups'] = unpack_groups(row['mcp_groups_json']) if 'mcp_groups_json' in row.keys() else None
     found = conn.execute('SELECT * FROM session_samples WHERE ts=? ORDER BY rss_kib DESC, session_key LIMIT ?',
                          (ts, DETAIL_LIMIT + 1)).fetchall()
     frame['sessions'] = []
     frame['truncated'] = len(found) > DETAIL_LIMIT
+    if frame['truncated']:
+        # A project can be the largest user even if each of its sessions
+        # falls below the session list cutoff.
+        frame['project_totals'] = {name: value for _, name, value in conn.execute(
+            _PROJECT_SAMPLES_SQL.format(when='s.ts=?') + ' ORDER BY usage DESC, name LIMIT ?',
+            (ts, DETAIL_LIMIT + 1))}
     for entry in found[:DETAIL_LIMIT]:
         item = dict(entry)
         item['projects'] = json.loads(item.pop('projects_json'))
@@ -99,6 +105,8 @@ def _key(session: dict) -> str:
 
 
 def project_totals(frame: dict) -> dict[str, int]:
+    if 'project_totals' in frame:
+        return frame['project_totals']
     projects = defaultdict(int)
     for entry in frame['sessions']:
         for part in entry.get('projects') or [entry]:
@@ -137,7 +145,9 @@ def _moment(conn: sqlite3.Connection | None, at: float, tables: set[str], recent
     previous_at = max((t for t in sources if t < ts), default=None)
     next_at = min((t for t in sources if t > ts), default=None)
     previous = fetch(previous_at) if previous_at is not None else None
-    if previous and ts - previous_at > 2 * max(frame['cadence'], previous['cadence']):
+    if previous and (ts - previous_at > 2 * max(frame['cadence'], previous['cadence'])
+                     or (frame.get('boot_ref') and previous.get('boot_ref')
+                         and frame['boot_ref'] != previous['boot_ref'])):
         previous = None
     prior = {_key(r): r.get('rss_kib') for r in previous['sessions']} if previous else {}
     sessions = []
@@ -149,9 +159,11 @@ def _moment(conn: sqlite3.Connection | None, at: float, tables: set[str], recent
         item['delta_rss_kib'] = (item['rss_kib'] - prior[key] if key.startswith('id:')
                                  and prior.get(key) is not None and item['rss_kib'] is not None else None)
         sessions.append(item)
-    prev_projects = project_totals(previous) if previous and not previous.get('truncated') else {}
+    prev_projects = (project_totals(previous) if previous and
+                     ('project_totals' in previous or not previous.get('truncated')) else {})
+    known_totals = 'project_totals' in frame or not frame.get('truncated')
     projects = [{'project': project, 'rss_kib': rss,
-                 'delta_rss_kib': rss - prev_projects[project] if project in prev_projects and not frame.get('truncated') else None}
+                 'delta_rss_kib': rss - prev_projects[project] if project in prev_projects and known_totals else None}
                 for project, rss in sorted(project_totals(frame).items(), key=lambda kv: -kv[1])]
     nearby = []
     if 'incident_samples' in tables:

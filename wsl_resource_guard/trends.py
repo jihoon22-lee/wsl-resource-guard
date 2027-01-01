@@ -9,7 +9,7 @@ import os
 from .processes import ProcessSnapshot, process_start_ticks
 
 
-def sustained_growth(points: list[tuple[float, int]], minimum: int, ratio: float) -> bool:
+def sustained_growth(points: list[tuple[float, float]], minimum: int, ratio: float) -> bool:
     """Require growth across the window, not just a high final reading.
 
     Compare five equal time spans, rather than assuming a constant cadence.
@@ -47,13 +47,16 @@ def sustained_growth(points: list[tuple[float, int]], minimum: int, ratio: float
 
 def service_growth(records: list[dict], sid: str) -> dict | None:
     """Inspect only the most recent uninterrupted service invocation."""
+    if not records:
+        return None
     generation = records[-1].get('generations', {}).get(sid)
     points = []
     for row in reversed(records):
         value = row['services'].get(sid)
         ts = row['timestamp']
         if (type(value) not in (int, float) or not 0 <= value < 2**63
-                or not math.isfinite(ts) or row.get('generations', {}).get(sid) != generation
+                or not math.isfinite(ts) or records[-1]['timestamp'] - ts > 6 * 3600
+                or row.get('generations', {}).get(sid) != generation
                 or (points and not 0 < points[-1][0] - ts <= 90)):
             break
         points.append((ts, value))
@@ -159,10 +162,18 @@ class ProcessObserver:
         first, last = samples[0], samples[-1]
         findings = []
         if last.ts - first.ts >= 600:
-            for key, minimum, ratio in (('rss_kib', 512 * 1024, .30), ('children', 10, .3),
+            for key, minimum, ratio in (('rss_kib', 512 * 1024, .30), ('cpu_percent', 25, .5), ('children', 10, .3),
                                         ('mcp', 5, .5), ('mcp_processes', 10, .5), ('fds', 128, .5)):
-                points = [(p.ts, getattr(p, key)) for p in samples]
-                if all(v is not None for _, v in points) and sustained_growth(points, minimum, ratio):
+                # A missing CPU baseline or FD observation starts a new series
+                # for this counter without invalidating independent counters.
+                points = []
+                for p in reversed(samples):
+                    value = getattr(p, key)
+                    if value is None:
+                        break
+                    points.append((p.ts, value))
+                points.reverse()
+                if points and last.ts - points[0][0] >= 600 and sustained_growth(points, minimum, ratio):
                     findings.append(key)
         keys = ('rss_kib', 'cpu_percent', 'children', 'mcp', 'mcp_processes', 'fds')
         return {'since': first.ts, 'samples': len(samples), 'findings': findings,
@@ -183,7 +194,7 @@ class ProcessObserver:
         for key, (since, cpu) in self._detached.items():
             pid, start = key
             proc = snapshot.processes.get(pid)
-            if (not proc or proc.start_ticks != start or proc.state in ('Z', 'X')
+            if (not proc or proc.cpu_jiffies is None or proc.start_ticks != start or proc.state in ('Z', 'X')
                     or pid in snapshot.root_for_pid or len(pending) >= 4096):
                 continue
             if cpu != proc.cpu_jiffies:

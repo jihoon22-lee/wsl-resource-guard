@@ -1,7 +1,7 @@
 """Resource-history reads, downsampling, and alert-episode extraction.
 
-The daemon appends one JSON object per line to history-YYYY-MM-DD.jsonl files
-under the state directory. Readers never write; the daemon is the only writer.
+The daemon writes SQLite and imports earlier JSONL files on first use.
+Readers never perform migrations or create a database.
 """
 from __future__ import annotations
 
@@ -508,7 +508,7 @@ def memory_attribution(state_path: Path, since: float, bucket_seconds: int,
     """
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):
-        return _check_result(OwnerHistoryDB(state_path).query_attribution(since, bucket_seconds, top=top))
+        return OwnerHistoryDB(state_path).query_attribution(since, bucket_seconds, top=top)
     buckets: dict[int, dict] = {}
     budget = _Budget()
     step = bucket_seconds or 60
@@ -526,17 +526,26 @@ def memory_attribution(state_path: Path, since: float, bucket_seconds: int,
                 usage = _project_usage(record)
                 _add_attribution(buckets, budget, int(record['timestamp'] // step), record['timestamp'],
                                  1, usage, usage)
+    return project_series(buckets, top)
+
+
+def project_series(buckets: dict, top: int = 7) -> dict:
+    """Rank by peak, plot sample-weighted means, and avoid a real project label collision."""
     peaks: dict[str, int] = {}
     for acc in buckets.values():
         for name, kib in acc['peak'].items():
             peaks[name] = max(peaks.get(name, 0), kib)
     keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
-    keys = keep + (['기타'] if len(peaks) > len(keep) else [])
+    keep_set = set(keep)
+    other = '기타'
+    while other in keep_set:
+        other += ' (합계)'
+    keys = keep + ([other] if len(peaks) > len(keep) else [])
     rows = []
     for _, acc in sorted(buckets.items()):
         sums = {}
         for name, kib in acc['sum'].items():
-            label = name if name in keep else '기타'
+            label = name if name in keep_set else other
             sums[label] = sums.get(label, 0) + kib
         rows.append({'timestamp': acc['timestamp'],
                      'projects': {k: round(v / acc['n']) for k, v in sums.items()}})
@@ -547,8 +556,8 @@ def session_history(state_path: Path, since: float, now: float | None = None,
                     active_gap: float = 300, *, limit: int | None = None) -> list[dict]:
     """Sessions seen in history, newest end first, with peak memory.
 
-    A session is identified by provider, root PID, and start minute (PIDs are
-    reused). ended=True once it has not been sampled for active_gap seconds.
+    Legacy JSONL uses provider, root PID and start minute. SQLite also supports
+    exact process identities. ended=True after active_gap seconds without a sample.
     """
     from .storage import OwnerHistoryDB
     if OwnerHistoryDB.exists(state_path):

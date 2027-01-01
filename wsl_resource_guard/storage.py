@@ -24,6 +24,39 @@ SCHEMA_VERSION = '1'
 HISTORY_DB_NAME = 'history.db'
 CONTROLLER_DB_NAME = 'controller.db'
 SEVERITY_RANK = {'normal': 0, 'warning': 1, 'critical': 2}
+MCP_FIELDS = ('root_pid', 'session_root_pid', 'root_name', 'project', 'provider',
+              'rss_kib', 'swap_kib', 'process_count', 'cpu_percent')
+
+
+def _pack_groups(groups) -> str | None:
+    """Store the field names once per sample instead of once per process."""
+    if not isinstance(groups, list):
+        return None
+    if not groups:
+        return '[]'
+    rows = [[g.get(key) for key in MCP_FIELDS] for g in groups[:64] if isinstance(g, dict)]
+    return json.dumps({'columns': MCP_FIELDS, 'rows': rows}, ensure_ascii=False, separators=(',', ':'))
+
+
+def unpack_groups(value: str | None) -> list[dict] | None:
+    if not value:
+        return None
+    data = json.loads(value)
+    if isinstance(data, dict):
+        return [{k: v for k, v in zip(data['columns'], row) if k in MCP_FIELDS} for row in data['rows']]
+    return [{k: row.get(k) for k in MCP_FIELDS} for row in data]
+
+
+# Compute peaks *after* combining all sessions of one project at a timestamp.
+# The only format argument is an internal, parameterized time predicate.
+_PROJECT_SAMPLES_SQL = """
+    SELECT s.ts,
+           COALESCE(NULLIF(json_extract(p.value, '$.project'), ''), NULLIF(s.project, ''), '(unknown)') AS name,
+           SUM(COALESCE(json_extract(p.value, '$.rss_kib'), s.rss_kib)) AS usage
+    FROM session_samples s LEFT JOIN json_each(s.projects_json) p ON 1
+    WHERE {when}
+    GROUP BY s.ts, name HAVING usage IS NOT NULL
+"""
 
 
 def _ensure_regular_or_absent(path: Path) -> None:
@@ -121,7 +154,8 @@ def _extract_host_gpu(metrics: dict) -> tuple[dict, dict]:
     if gpu is None:
         raw_gpu = metrics.get('gpu') if isinstance(metrics.get('gpu'), dict) else None
         raw_host = metrics.get('host') if isinstance(metrics.get('host'), dict) else {}
-        if (not raw_gpu or raw_gpu.get('status') != 'ok') and isinstance(raw_host.get('gpu'), dict):
+        if ((not raw_gpu or raw_gpu.get('status') != 'ok') and raw_host.get('status') == 'ok'
+                and isinstance(raw_host.get('gpu'), dict)):
             raw_gpu = dict(raw_host['gpu'])
             raw_gpu.setdefault('observed_at', raw_host.get('observed_at'))
         devices = raw_gpu.get('devices') if isinstance(raw_gpu, dict) and isinstance(raw_gpu.get('devices'), list) else []
@@ -185,6 +219,8 @@ def _row_to_history_record(row: sqlite3.Row) -> dict:
         'vmmem_bytes': row['vmmem_bytes'],
         'vmmem_observed_at': row['vmmem_observed_at'] or 0.0,
     }
+    if 'host_status' in row.keys() and row['host_status']:
+        metrics['host_status'] = row['host_status']
     if row['host_observed_at'] is not None:
         metrics['host_memory'] = {
             'available_bytes': row['host_avail_bytes'],
@@ -367,7 +403,7 @@ class OwnerHistoryDB:
         for table, additions in (
             ('resource_samples', {'host_commit_peak': 'INTEGER', 'commit_source': 'TEXT',
                                   'cadence': 'INTEGER', 'events_json': 'TEXT', 'boot_ref': 'TEXT',
-                                  'mcp_groups_json': 'TEXT'}),
+                                  'mcp_groups_json': 'TEXT', 'session_count': 'INTEGER', 'host_status': 'TEXT'}),
             ('session_samples', {'cpu_percent': 'REAL', 'process_count': 'INTEGER', 'mcp_rss_kib': 'INTEGER'}),
         ):
             columns = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
@@ -381,11 +417,10 @@ class OwnerHistoryDB:
         metrics = record.get('metrics')
         if ts is None or not isinstance(metrics, dict):
             return
-        already_exists = conn.execute('SELECT 1 FROM resource_samples WHERE ts = ?', (ts,)).fetchone() is not None
         host, gpu = _extract_host_gpu(metrics)
         cpu_some, io_some = _extract_pressure(metrics)
-        conn.execute(
-            """INSERT OR REPLACE INTO resource_samples (
+        inserted = conn.execute(
+            """INSERT OR IGNORE INTO resource_samples (
                 ts, severity, reasons_json, observations_json, pending_json,
                 mem_total_kib, mem_available_kib, swap_total_kib, swap_free_kib,
                 psi_some_avg60, psi_full_avg60, psi_status,
@@ -395,8 +430,8 @@ class OwnerHistoryDB:
                 gpu_used_bytes, gpu_total_bytes, gpu_util, gpu_observed_at,
                 cpu_psi_some, io_psi_some,
                 mcp_rss_kib, mcp_count, mcp_process_count, host_commit_peak, commit_source,
-                cadence, events_json, boot_ref, mcp_groups_json
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                cadence, events_json, boot_ref, mcp_groups_json, session_count, host_status
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 ts,
                 str(record.get('severity') or 'unknown'),
@@ -434,10 +469,15 @@ class OwnerHistoryDB:
                 _finite_int(record.get('cadence')),
                 json.dumps(record['events']) if record.get('events') else None,
                 record.get('boot_ref'),
-                json.dumps(record['mcp_groups'], ensure_ascii=False, separators=(',', ':'))
-                if 'mcp_groups' in record else None,
+                _pack_groups(record.get('mcp_groups')),
+                len(record['sessions']) if isinstance(record.get('sessions'), list) else None,
+                metrics.get('host_status'),
             ),
         )
+        # A timestamp identifies one immutable observation. A retry must not
+        # change its raw values while retaining the previous aggregates.
+        if not inserted.rowcount:
+            return
         project_totals: dict[str, int] = {}
         for session in record.get('sessions') or []:
             if not isinstance(session, dict):
@@ -488,16 +528,15 @@ class OwnerHistoryDB:
                     _finite_int(session.get('mcp_rss_kib')),
                 ),
             )
-            if not already_exists:
-                conn.execute("""INSERT INTO session_hours VALUES(?,?,?,?,?,?,?)
-                    ON CONFLICT(hour,session_key) DO UPDATE SET
-                        sum_rss_kib=COALESCE(sum_rss_kib,0)+COALESCE(excluded.sum_rss_kib,0),
-                        peak_rss_kib=MAX(COALESCE(peak_rss_kib,excluded.peak_rss_kib),
-                                         COALESCE(excluded.peak_rss_kib,peak_rss_kib)),
-                        samples=samples+excluded.samples,
-                        first_seen=MIN(first_seen,excluded.first_seen),
-                        last_seen=MAX(last_seen,excluded.last_seen)""",
-                    (int(ts // 3600), key, rss_kib, rss_kib, int(rss_kib is not None), ts, ts))
+            conn.execute("""INSERT INTO session_hours VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(hour,session_key) DO UPDATE SET
+                    sum_rss_kib=COALESCE(sum_rss_kib,0)+COALESCE(excluded.sum_rss_kib,0),
+                    peak_rss_kib=MAX(COALESCE(peak_rss_kib,excluded.peak_rss_kib),
+                                     COALESCE(excluded.peak_rss_kib,peak_rss_kib)),
+                    samples=samples+excluded.samples,
+                    first_seen=MIN(first_seen,excluded.first_seen),
+                    last_seen=MAX(last_seen,excluded.last_seen)""",
+                (int(ts // 3600), key, rss_kib, rss_kib, int(rss_kib is not None), ts, ts))
             conn.execute(
                 """INSERT INTO session_rollup (
                     session_key, provider, root_pid, root_name, project,
@@ -512,7 +551,7 @@ class OwnerHistoryDB:
                     persistent = MAX(persistent, excluded.persistent)""",
                 (key, provider, pid, root_name, proj_name, ts - age, ts, ts, rss_kib, mcp_cnt, pers),
             )
-        if project_totals and not already_exists:
+        if project_totals or record.get('sessions') == []:
             bkt = int(ts // 300)
             conn.execute(
                 """INSERT INTO bucket_5m_meta (bkt, max_ts, n_ts) VALUES (?, ?, 1)
@@ -547,60 +586,20 @@ class OwnerHistoryDB:
             FROM session_samples
             GROUP BY session_key
         """)
-        # Populate compact 5-minute bucket metadata (4k rows for 14d).
+        # One denominator per observed sample, including a known empty list.
         conn.execute("""
-            INSERT OR REPLACE INTO bucket_5m_meta (bkt, max_ts, n_ts)
-            SELECT CAST(ts / 300 AS INTEGER) AS bkt, MAX(ts), COUNT(DISTINCT ts)
-            FROM session_samples
-            GROUP BY bkt
+            INSERT INTO bucket_5m_meta (bkt, max_ts, n_ts)
+            SELECT CAST(ts / 300 AS INTEGER), MAX(ts), COUNT(*)
+            FROM resource_samples r
+            WHERE r.session_count=0 OR EXISTS(SELECT 1 FROM session_samples s WHERE s.ts=r.ts)
+            GROUP BY 1
         """)
-        # Populate compact 5-minute project rollups (~20k rows for 14d instead of 130k raw rows).
-        conn.execute("""
-            INSERT OR REPLACE INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib)
-            SELECT CAST(ts / 300 AS INTEGER) AS bkt, proj, SUM(ts_rss), MAX(ts_rss)
-            FROM (
-                SELECT ts,
-                       COALESCE(NULLIF(json_extract(projects_json, '$[0].project'), ''), NULLIF(project, ''), '(unknown)') AS proj,
-                       SUM(COALESCE(json_extract(projects_json, '$[0].rss_kib'), rss_kib)) AS ts_rss
-                FROM session_samples
-                WHERE instr(projects_json, '},{') = 0
-                GROUP BY ts, proj
-            )
-            GROUP BY bkt, proj
+        conn.execute(f"""
+            INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib)
+            SELECT CAST(ts / 300 AS INTEGER), name, SUM(usage), MAX(usage)
+            FROM ({_PROJECT_SAMPLES_SQL.format(when='1')})
+            GROUP BY 1, name
         """)
-        multi = conn.execute(
-            "SELECT ts, projects_json FROM session_samples WHERE instr(projects_json, '},{') > 0"
-        ).fetchall()
-        if multi:
-            by_ts: dict[tuple[float, str], int] = {}
-            for row in multi:
-                ts_f = float(row[0])
-                try:
-                    parts = json.loads(row[1])
-                except ValueError:
-                    continue
-                for part in parts:
-                    if isinstance(part, dict):
-                        pname = str(part.get('project') or '(unknown)')
-                        by_ts[(ts_f, pname)] = by_ts.get((ts_f, pname), 0) + int(part.get('rss_kib') or 0)
-            by_bkt: dict[tuple[int, str], list[int]] = {}
-            for (ts_f, pname), kib in by_ts.items():
-                key = (int(ts_f // 300), pname)
-                cur = by_bkt.get(key)
-                if cur is None:
-                    by_bkt[key] = [kib, kib]
-                else:
-                    cur[0] += kib
-                    if kib > cur[1]:
-                        cur[1] = kib
-            for (bkt, pname), (s_kib, p_kib) in by_bkt.items():
-                conn.execute(
-                    """INSERT INTO project_bucket_5m (bkt, project, sum_rss_kib, peak_rss_kib) VALUES (?,?,?,?)
-                       ON CONFLICT(bkt, project) DO UPDATE SET
-                           sum_rss_kib = sum_rss_kib + excluded.sum_rss_kib,
-                           peak_rss_kib = MAX(peak_rss_kib, excluded.peak_rss_kib)""",
-                    (bkt, pname, s_kib, p_kib),
-                )
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('rollups_v050', ?)", (str(time.time()),))
 
     def _import_legacy_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -771,163 +770,52 @@ class OwnerHistoryDB:
         return out
 
     def query_attribution(self, since: float, bucket_seconds: int, top: int = 7) -> dict:
+        """Use complete five-minute buckets only. Rebuild a partial edge from exact samples."""
+        from .history import project_series
         step = bucket_seconds or 60
         conn = _open_db(self.path, readonly=True)
         conn.row_factory = None
+        buckets = {}
         try:
-            if step >= 300 and step % 300 == 0:
-                has_rollup = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_bucket_5m'"
-                ).fetchone() is not None
-                if has_rollup and conn.execute(
-                    "SELECT 1 FROM meta WHERE key = 'rollups_v050'"
-                ).fetchone() is not None:
-                    return self._query_attribution_rollup(conn, since, step, top)
-            # 1h range (step=60, ~300 rows) or pre-v0.5 read-only fallback.
-            return self._query_attribution_legacy(conn, since, step, top)
+            conn.execute('BEGIN')
+            rollup = step % 300 == 0 and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_bucket_5m'"
+            ).fetchone() and conn.execute("SELECT 1 FROM meta WHERE key='rollups_v050'").fetchone()
+            first_full = math.ceil(since / 300)
+            if rollup:
+                factor = step // 300
+                for key, ts, n in conn.execute("""
+                    SELECT bkt / ?, MAX(max_ts), SUM(n_ts)
+                    FROM bucket_5m_meta WHERE bkt>=? GROUP BY 1""", (factor, first_full)):
+                    buckets[key] = {'timestamp': ts, 'n': n, 'sum': {}, 'peak': {}}
+                for key, name, total, peak in conn.execute("""
+                    SELECT bkt / ?, project, SUM(sum_rss_kib), MAX(peak_rss_kib)
+                    FROM project_bucket_5m WHERE bkt>=? GROUP BY 1, project""", (factor, first_full)):
+                    if key in buckets:
+                        buckets[key]['sum'][name] = total
+                        buckets[key]['peak'][name] = peak
+            if not rollup or first_full * 300 > since:
+                # A missing list in an old sample is not evidence of zero usage.
+                columns = {r[1] for r in conn.execute('PRAGMA table_info(resource_samples)')}
+                empty = 'r.session_count=0 OR ' if 'session_count' in columns else ''
+                period = 'ts>=? AND ts<?' if rollup else 'ts>=?'
+                params = (since, first_full * 300) if rollup else (since,)
+                for key, ts, n in conn.execute(f"""
+                    SELECT CAST(ts / ? AS INTEGER), MAX(ts), COUNT(*)
+                    FROM resource_samples r WHERE {period}
+                        AND ({empty}EXISTS(SELECT 1 FROM session_samples s WHERE s.ts=r.ts))
+                    GROUP BY 1""", (step, *params)):
+                    acc = buckets.setdefault(key, {'timestamp': ts, 'n': 0, 'sum': {}, 'peak': {}})
+                    acc['n'] += n
+                    acc['timestamp'] = max(ts, acc['timestamp'])
+                for ts, name, usage in conn.execute(_PROJECT_SAMPLES_SQL.format(when=period), params):
+                    acc = buckets.get(int(ts // step))
+                    if acc is not None:
+                        acc['sum'][name] = acc['sum'].get(name, 0) + usage
+                        acc['peak'][name] = max(acc['peak'].get(name, 0), usage)
         finally:
             conn.close()
-
-    @staticmethod
-    def _query_attribution_rollup(conn: sqlite3.Connection, since: float, step: int, top: int) -> dict:
-        factor = step // 300
-        min_bkt = int(since // 300)
-        bkt_meta = conn.execute(
-            """SELECT (bkt / ?) AS out_bkt, MAX(max_ts) AS max_ts, SUM(n_ts) AS n_ts
-               FROM bucket_5m_meta
-               WHERE bkt >= ?
-               GROUP BY out_bkt
-               ORDER BY out_bkt ASC""",
-            (factor, min_bkt),
-        ).fetchall()
-        if not bkt_meta:
-            return {'keys': [], 'rows': []}
-        buckets: dict[int, dict] = {
-            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}}
-            for bkt, max_ts, n_ts in bkt_meta
-        }
-        agg = conn.execute(
-            """SELECT (bkt / ?) AS out_bkt, project, SUM(sum_rss_kib), MAX(peak_rss_kib)
-               FROM project_bucket_5m
-               WHERE bkt >= ?
-               GROUP BY out_bkt, project""",
-            (factor, min_bkt),
-        ).fetchall()
-        peaks: dict[str, int] = {}
-        for bkt, proj, sum_rss, peak_rss in agg:
-            acc = buckets.get(int(bkt))
-            if acc is None:
-                continue
-            s_val = int(sum_rss or 0)
-            p_val = int(peak_rss or 0)
-            if s_val:
-                acc['sum'][proj] = s_val
-            if p_val > peaks.get(proj, 0):
-                peaks[proj] = p_val
-        keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
-        keep_set = set(keep)
-        keys = keep + (['기타'] if len(peaks) > len(keep) else [])
-        out_rows = []
-        for _, acc in sorted(buckets.items()):
-            sums: dict[str, int] = {}
-            n = max(1, acc['n'])
-            for name, kib in acc['sum'].items():
-                label = name if name in keep_set else '기타'
-                sums[label] = sums.get(label, 0) + kib
-            out_rows.append({'timestamp': acc['timestamp'],
-                             'projects': {k: round(v / n) for k, v in sums.items()}})
-        return {'keys': keys, 'rows': out_rows}
-
-    @staticmethod
-    def _query_attribution_legacy(conn: sqlite3.Connection, since: float, step: int, top: int) -> dict:
-        bkt_meta = conn.execute(
-            """SELECT CAST(ts / ? AS INTEGER) AS bkt, MAX(ts) AS max_ts, COUNT(DISTINCT ts) AS n_ts
-               FROM session_samples
-               WHERE ts >= ?
-               GROUP BY bkt
-               ORDER BY bkt ASC""",
-            (step, since),
-        ).fetchall()
-        if not bkt_meta:
-            return {'keys': [], 'rows': []}
-        buckets: dict[int, dict] = {
-            int(bkt): {'timestamp': float(max_ts), 'n': int(n_ts), 'sum': {}, 'peak': {}}
-            for bkt, max_ts, n_ts in bkt_meta
-        }
-        sql_rows = conn.execute(
-            """SELECT bkt, project, SUM(ts_rss) AS sum_rss, MAX(ts_rss) AS peak_rss, MAX(has_multi) AS any_multi
-               FROM (
-                   SELECT CAST(ts / ? AS INTEGER) AS bkt, ts,
-                          COALESCE(NULLIF(project, ''), '(unknown)') AS project,
-                          SUM(CASE WHEN instr(projects_json, '},{') = 0 THEN rss_kib ELSE 0 END) AS ts_rss,
-                          MAX(instr(projects_json, '},{')) AS has_multi
-                   FROM session_samples
-                   WHERE ts >= ?
-                   GROUP BY bkt, ts, project
-               )
-               GROUP BY bkt, project""",
-            (step, since),
-        ).fetchall()
-        has_multi = False
-        for bkt, proj, sum_rss, peak_rss, any_multi in sql_rows:
-            if any_multi:
-                has_multi = True
-            acc = buckets.get(int(bkt))
-            if acc is None:
-                continue
-            if sum_rss:
-                acc['sum'][proj] = acc['sum'].get(proj, 0) + int(sum_rss)
-            if peak_rss and int(peak_rss) > acc['peak'].get(proj, 0):
-                acc['peak'][proj] = int(peak_rss)
-        multi_rows = conn.execute(
-            """SELECT ts, projects_json
-               FROM session_samples
-               WHERE ts >= ? AND instr(projects_json, '},{') > 0
-               ORDER BY ts ASC""",
-            (since,),
-        ).fetchall() if has_multi else []
-        if multi_rows:
-            cur_ts: float | None = None
-            cur_usage: dict[str, int] = {}
-
-            def _merge_multi(ts_val: float, usage_map: dict[str, int]) -> None:
-                acc = buckets.get(int(ts_val // step))
-                if acc is None:
-                    return
-                for name, kib in usage_map.items():
-                    acc['sum'][name] = acc['sum'].get(name, 0) + kib
-                    if kib > acc['peak'].get(name, 0):
-                        acc['peak'][name] = kib
-
-            for ts_val, pj in multi_rows:
-                ts_f = float(ts_val)
-                if cur_ts is not None and ts_f != cur_ts:
-                    _merge_multi(cur_ts, cur_usage)
-                    cur_usage = {}
-                cur_ts = ts_f
-                for part in json.loads(pj):
-                    name = str(part.get('project') or '(unknown)')
-                    cur_usage[name] = cur_usage.get(name, 0) + int(part.get('rss_kib') or 0)
-            if cur_ts is not None:
-                _merge_multi(cur_ts, cur_usage)
-        peaks: dict[str, int] = {}
-        for acc in buckets.values():
-            for name, kib in acc['peak'].items():
-                if kib > peaks.get(name, 0):
-                    peaks[name] = kib
-        keep = [name for name, _ in sorted(peaks.items(), key=lambda kv: -kv[1])[:top]]
-        keep_set = set(keep)
-        keys = keep + (['기타'] if len(peaks) > len(keep) else [])
-        out_rows = []
-        for _, acc in sorted(buckets.items()):
-            sums: dict[str, int] = {}
-            n = max(1, acc['n'])
-            for name, kib in acc['sum'].items():
-                label = name if name in keep_set else '기타'
-                sums[label] = sums.get(label, 0) + kib
-            out_rows.append({'timestamp': acc['timestamp'],
-                             'projects': {k: round(v / n) for k, v in sums.items()}})
-        return {'keys': keys, 'rows': out_rows}
+        return project_series(buckets, top)
 
     def query_session_history(self, since: float, now: float | None = None,
                               active_gap: float = 300, *, limit: int | None = None) -> list[dict]:

@@ -80,9 +80,79 @@ class InvestigationTests(unittest.TestCase):
         self.add(later)
         rows = self.db.query_chart(0, 3600)
         self.assertEqual([x['gap_before'] for x in rows], [False, True, True])
+        self.assertEqual([x['gap_reason'] for x in rows], [None, 'interval', 'boot'])
         self.assertEqual(rows[-1]['events'], [])
         self.assertEqual(self.detail(at=3900)['status'], 'gap')
         self.assertIsNone(self.detail(at=4200)['sessions'][0]['delta_rss_kib'])
+        self.assertIsNone(self.detail(at=4260)['projects'][0]['delta_rss_kib'])
+
+    def test_replayed_sample_and_partial_project_buckets(self):
+        self.add(example(3600, rss=9999))
+        row = example(3660, rss=1000)
+        row['sessions'][0]['projects'] = [
+            {'project': '기타', 'rss_kib': 800}, {'project': 'tools', 'rss_kib': 200}]
+        row['sessions'].append(dict(row['sessions'][0], session_id='b' * 32, root_pid=43,
+                                    rss_kib=100, projects=[{'project': '기타', 'rss_kib': 100}]))
+        self.add(row)
+        self.add(example(3660, rss=128))  # replay cannot partially overwrite the original
+        self.add(dict(example(3720), sessions=[]))
+        missing = example(3780)
+        del missing['sessions']
+        self.add(missing)
+        self.assertEqual(self.detail(at=3660)['sessions'][0]['rss_kib'], 1000)
+        for step, since in [(300, 3601), (1800, 3660), (3600, 3601)]:
+            result = self.db.query_attribution(since, step, top=1)
+            self.assertEqual(result['keys'], ['기타', '기타 (합계)'])
+            self.assertEqual(result['rows'], [{'timestamp': 3720, 'projects': {'기타': 450, '기타 (합계)': 100}}])
+        self.assertEqual(self.db.query_attribution(3600, 300)['rows'][0]['projects']['기타'], 300)
+        self.assertEqual(self.detail(start=3600, end=7200)['sessions'][0]['mean_rss_kib'], 5499.5)
+
+    def test_mcp_summary_preserves_counts_and_excludes_private_fields(self):
+        row = example(3600)
+        row['mcp_groups'] = [{'root_pid': i, 'session_root_pid': 42, 'root_name': 'node',
+                              'project': 'demo', 'rss_kib': 30, 'command': '/private',
+                              'cpu_percent': None, 'process_count': 3} for i in range(100, 180)]
+        self.add(row)
+        groups = self.detail(at=3600)['mcp_groups']
+        self.assertEqual(len(groups), 64)
+        self.assertEqual(groups[0]['session_root_pid'], 42)
+        self.assertEqual(groups[0]['process_count'], 3)
+        self.assertIsNone(groups[0]['cpu_percent'])
+        self.assertNotIn('command', groups[0])
+        self.assertNotIn(b'/private', self.db.path.read_bytes())
+
+    def test_project_rank_includes_sessions_beyond_the_visible_list(self):
+        for ts, small in ((300, 60), (360, 70)):
+            row = example(ts)
+            row['sessions'] = [dict(row['sessions'][0], session_id=f'{i:032x}', root_pid=i + 10,
+                                    project=str(i) if i < 100 else 'group', rss_kib=100 if i < 100 else small)
+                               for i in range(103)]
+            self.add(row)
+        detail = self.detail(at=360)
+        self.assertTrue(detail['truncated'])
+        self.assertEqual(len(detail['sessions']), 100)
+        self.assertEqual(detail['projects'][0], {'project': 'group', 'rss_kib': 210, 'delta_rss_kib': 30})
+
+    def test_stale_agent_values_are_not_new_observations(self):
+        settings = Settings(state_dir=str(self.path))
+        host = {'schema': 1, 'observed_at': 3500, 'status': 'ok',
+                'memory': {'available_bytes': 1234}, 'vmmem': {'working_set_bytes': 999},
+                'gpu': {'status': 'ok', 'devices': [{'util_percent': 60}]}}
+        with (patch.object(daemon, 'read_system_metrics',
+                           side_effect=[SystemMetrics(t, 4096, 2048, 10, 10, 1, .1, 5, 0) for t in (3600, 3660)]),
+              patch.object(daemon, 'read_host_snapshot', side_effect=[host, dict(host, status='timeout')]),
+              patch.object(daemon, 'read_disks', return_value=[]), patch.object(daemon, 'read_gpu', return_value={}),
+              patch.object(daemon, 'build_snapshot', return_value=ProcessSnapshot({}, [], [], {}, {})),
+              patch('wsl_resource_guard.hostbridge.windows_agent_dir', return_value=None)):
+            for _ in range(2):
+                self.add(daemon._history_record(*daemon.sample(settings, incident_mode=True, shared_dir=self.home)))
+        self.assertEqual(self.detail(at=3600)['metrics']['vmmem_bytes'], 999)
+        latest = self.detail(at=3660)['metrics']
+        self.assertIsNone(latest['vmmem_bytes'])
+        self.assertEqual(latest['vmmem_observed_at'], 3500)
+        self.assertEqual(latest['host_status'], 'timeout')
+        self.assertNotIn('host_memory', latest)
+        self.assertNotIn('gpu_summary', latest)
 
     def test_range_edges_are_exact_and_pid_reuse_is_separate(self):
         for i in range(181):
@@ -106,7 +176,8 @@ class InvestigationTests(unittest.TestCase):
         conn.execute('DROP TABLE session_hours')
         for key in ('cpu_percent', 'process_count', 'mcp_rss_kib'):
             conn.execute(f'ALTER TABLE session_samples DROP COLUMN {key}')
-        for key in ('events_json', 'cadence', 'boot_ref', 'mcp_groups_json', 'host_commit_peak', 'commit_source'):
+        for key in ('events_json', 'cadence', 'boot_ref', 'mcp_groups_json', 'host_commit_peak', 'commit_source',
+                    'host_status', 'session_count'):
             conn.execute(f'ALTER TABLE resource_samples DROP COLUMN {key}')
         conn.commit()
         conn.close()

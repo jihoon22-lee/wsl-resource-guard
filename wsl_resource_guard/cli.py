@@ -77,7 +77,8 @@ def _cpu(value: float | None) -> str:
 
 def _apply_cpu_rates(settings: Settings, snapshot) -> None:
     state = load_state(settings.state_path / "state.json")
-    apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), time.time(), os.sysconf("SC_CLK_TCK"))
+    apply_cpu_rates(snapshot, state.get("cpu_jiffies", {}), time.time(), os.sysconf("SC_CLK_TCK"),
+                    max_interval=2 * settings.interval_seconds)
 
 
 def _notification_state(settings: Settings) -> dict:

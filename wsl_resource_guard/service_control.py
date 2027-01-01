@@ -1592,7 +1592,7 @@ class Controller:
             state = self._owner_context()['state']
             snapshot = build_snapshot(settings.project_roots, uid=owner.pw_uid)
             apply_cpu_rates(snapshot, state.get('cpu_jiffies', {}), time.time(),
-                            os.sysconf('SC_CLK_TCK'))
+                            os.sysconf('SC_CLK_TCK'), max_interval=2 * settings.interval_seconds)
             metrics = state.get('metrics') or read_system_metrics().to_dict()
             top_other = sorted(
                 (p for pid, p in snapshot.processes.items()

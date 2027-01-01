@@ -62,7 +62,7 @@ def _bucket(rows, previous, gap, step):
     rec = _row_to_history_record(last)
     events, reasons = event_summary(rows, previous)
     rec.update(bucket_start=first['ts'], bucket_end=last['ts'], samples=len(rows),
-               cadence=last['cadence'] or 60, gap_before=gap, events=events)
+               cadence=last['cadence'] or 60, gap_before=bool(gap), gap_reason=gap, events=events)
     if not step:
         return rec
     worst = max(rows, key=lambda r: SEVERITY_RANK.get(r['severity'], 1))
@@ -103,7 +103,7 @@ def chart_rows(conn: sqlite3.Connection, since: float, step: int) -> list[dict]:
     from .history import _Budget
     columns = {r[1] for r in conn.execute('PRAGMA table_info(resource_samples)')}
     extra = ', '.join(key if key in columns else 'NULL AS ' + key
-                      for key in ('cadence', 'boot_ref', 'events_json', 'host_commit_peak', 'commit_source'))
+                      for key in ('cadence', 'boot_ref', 'events_json', 'host_commit_peak', 'commit_source', 'host_status'))
     # Leave per-process JSON on disk. Convert once for constant-time repeated
     # field access within a bucket (sqlite3.Row scans column names linearly).
     sql = f"""SELECT ts, severity, reasons_json, observations_json, mem_total_kib, mem_available_kib,
@@ -122,7 +122,7 @@ def chart_rows(conn: sqlite3.Connection, since: float, step: int) -> list[dict]:
     result = []
     budget = _Budget()
     group = []
-    gap = False
+    gap = None
 
     def finish():
         item = _bucket(group, previous, gap, step)
@@ -135,15 +135,18 @@ def chart_rows(conn: sqlite3.Connection, since: float, step: int) -> list[dict]:
         if not math.isfinite(ts):
             continue
         prior = group[-1] if group else previous
-        interrupted = prior is not None and (
-            ts - prior['ts'] > 2 * max(prior['cadence'] or 60, row['cadence'] or 60)
-            or (prior['boot_ref'] and row['boot_ref'] and prior['boot_ref'] != row['boot_ref']))
+        interrupted = None
+        if prior is not None:
+            if prior['boot_ref'] and row['boot_ref'] and prior['boot_ref'] != row['boot_ref']:
+                interrupted = 'boot'
+            elif ts - prior['ts'] > 2 * max(prior['cadence'] or 60, row['cadence'] or 60):
+                interrupted = 'interval'
         if group and (not step or interrupted or ts // step != group[0]['ts'] // step):
             finish()
             previous = group[-1]
             group = []
         if not group:
-            gap = bool(interrupted)
+            gap = interrupted
         group.append(row)
     if group:
         finish()

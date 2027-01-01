@@ -111,7 +111,8 @@ class OwnerData:
         if OwnerHistoryDB.exists(path):
             result = OwnerHistoryDB(path).query_chart(since, bucket)
         elif bucket:
-            result = read_history_downsampled(path, since, bucket)
+            result = [dict(row, legacy_aggregate=True)
+                      for row in read_history_downsampled(path, since, bucket)]
         else:
             result = read_history(path, since, limit=1800)
         with self._history_lock:
@@ -119,24 +120,19 @@ class OwnerData:
         return result
 
     def attribution(self, range_key: str = '3h') -> dict:
-        from .history import HISTORY_RANGES, memory_attribution
+        from .history import HISTORY_RANGES, memory_attribution, project_series
         if range_key == '10m':
             from .investigation import project_totals
             from .recent import read_recent
             frames = read_recent(self._state_path(), time.time())
-            rows = [{'timestamp': r['timestamp'], 'projects': project_totals(r)}
-                    for r in frames if not r.get('truncated')]
-            peaks = {}
-            for row in rows:
-                for name, rss in row['projects'].items():
-                    peaks[name] = max(peaks.get(name, 0), rss)
-            keys = sorted(peaks, key=peaks.get, reverse=True)[:7]
-            if len(peaks) > len(keys):
-                for row in rows:
-                    projects = row['projects']
-                    projects['기타'] = sum(projects.pop(k) for k in list(projects) if k not in keys)
-                keys.append('기타')
-            return {'keys': keys, 'rows': rows}
+            buckets = {}
+            for frame in frames:
+                if frame.get('truncated'):
+                    continue
+                ts = frame['timestamp']
+                totals = project_totals(frame)
+                buckets[ts] = {'timestamp': ts, 'n': 1, 'sum': totals, 'peak': totals}
+            return project_series(buckets)
         if range_key not in HISTORY_RANGES:
             range_key = '3h'
         seconds, bucket = HISTORY_RANGES[range_key]

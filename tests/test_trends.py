@@ -66,6 +66,18 @@ def snapshot(n):
 
 
 class ProcessTrendTests(unittest.TestCase):
+    @patch('wsl_resource_guard.trends._open_fd_count', return_value=None)
+    def test_cpu_trend_only_after_contiguous_measured_values(self, _fds):
+        obs = ProcessObserver()
+        snap = snapshot(3)
+        for i in range(23):
+            snap.sessions[0].cpu_percent = None if not i else 2 * i
+            trend = obs.observe(snap, 30 * i, 15)['sessions']['a' * 32]
+            self.assertEqual(trend['findings'], ['cpu_percent'] if i >= 21 else [])
+        snap.sessions[0].cpu_percent = None
+        trend = obs.observe(snap, 690, 15)['sessions']['a' * 32]
+        self.assertEqual(trend['findings'], [])
+
     def test_growth_evidence_and_watch_reset(self):
         obs = ProcessObserver()
         with patch('wsl_resource_guard.trends._open_fd_count', side_effect=range(200, 500, 10)):

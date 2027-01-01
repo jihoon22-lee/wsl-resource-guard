@@ -28,6 +28,8 @@ from wsl_resource_guard.webapp import create_app
 def fixture(home, base, count, sessions):
     db = OwnerHistoryDB(home / '.local/state/wsl-resource-guard')
     conn = _open_db(db.path, wal=False)
+    sizes = {}
+    page = conn.execute('PRAGMA page_size').fetchone()[0]
     try:
         db._ensure_ready(conn)
         with conn:
@@ -35,7 +37,14 @@ def fixture(home, base, count, sessions):
                 ts = base + i * 60
                 db._insert_resource_row(conn, {
                     'timestamp': ts, 'severity': 'critical', 'reasons': ['E: 디스크 여유 2.7%'],
-                    'events': ['disk'], 'cadence': 60,
+                    'events': ['disk'], 'cadence': 60, 'boot_ref': 'f' * 36,
+                    'mcp_count': sessions * 2, 'mcp_process_count': sessions * 4,
+                    'mcp_groups': [
+                        {'root_pid': 500 + j, 'session_root_pid': j // 2 + 10, 'provider': 'codex',
+                         'project': f'project-{j//2}', 'root_name': 'node', 'rss_kib': 512,
+                         'cpu_percent': i % 5, 'swap_kib': 0, 'process_count': 2}
+                        for j in range(sessions * 2)
+                    ],
                     'metrics': {'mem_total_kib': 20 * 2**20, 'mem_available_kib': (i % 12 + 1) * 2**20,
                                 'swap_total_kib': 8 * 2**20, 'swap_free_kib': 2**20,
                                 'psi_some_avg60': i % 21, 'psi_full_avg60': i % 5, 'oom_kills': i // 777,
@@ -50,9 +59,11 @@ def fixture(home, base, count, sessions):
                         for j in range(sessions)
                     ],
                 })
+                if i + 1 in (1440, 7 * 1440, count):
+                    sizes[str((i + 1) // 1440)] = page * conn.execute('PRAGMA page_count').fetchone()[0]
     finally:
         conn.close()
-    return db.path.stat().st_size
+    return db.path.stat().st_size, sizes
 
 
 def benchmark():
@@ -63,7 +74,7 @@ def benchmark():
     base = int(time.time() // 60) * 60 - count * 60
     with tempfile.TemporaryDirectory(prefix='wrg-history-bench-') as directory:
         home = Path(directory)
-        size = fixture(home, base, count, sessions)
+        size, sizes = fixture(home, base, count, sessions)
         worker = ResidentOwnerWorker(SimpleNamespace(pw_uid=account.pw_uid, pw_name=account.pw_name,
                                                      pw_dir=directory, pw_gid=account.pw_gid))
         controller = Controller(home / 'registry.json', shared=home / 'shared')
@@ -86,6 +97,8 @@ def benchmark():
                         body = response.json()
                         if key == '시점':
                             assert body['timestamp'] == moment and len(body['sessions']) == sessions
+                            assert len(body['mcp_groups']) == sessions * 2
+                            assert body['mcp_groups'][-1]['session_root_pid'] == 9 + sessions
                         else:
                             assert body['samples'] == count - int(i != 0) and body['truncated']
                             assert body['sessions'][0]['peak_rss_kib'] == sessions * 40960 + count - 1
@@ -99,7 +112,8 @@ def benchmark():
                                       ('p95', sorted(values)[math.ceil(.95 * len(values))-1])]:
                 results.append({'name': f'{key} {percentile}', 'before': 200, 'after': round(value, 2),
                                 'unit': 'ms', 'better': 'lower', 'context': '목표 상한 대비 실측, 예열 후 40회'})
-        return {'samples': count, 'session_rows': count * sessions, 'db_bytes': size, 'results': results}
+        return {'samples': count, 'session_rows': count * sessions, 'db_bytes': size,
+                'bytes_by_day': sizes, 'mcp_per_sample': sessions * 2, 'results': results}
 
 
 if __name__ == '__main__':
