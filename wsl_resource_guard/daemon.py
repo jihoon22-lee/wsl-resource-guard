@@ -26,6 +26,7 @@ from .hostbridge import detected_vhd_path, read_host_snapshot
 from .metrics import KIB_PER_GIB, SystemMetrics, read_system_metrics
 from .notifications import SKIPPED_DETAILS, Notifier, NotificationResult
 from .processes import ProcessSnapshot, SessionUsage, apply_cpu_rates, build_snapshot, process_start_ticks
+from .trends import ProcessObserver
 from .reporting import build_html_report, build_text_report, collect_resource_rows
 
 
@@ -1051,7 +1052,8 @@ def _persist_incidents(settings: Settings, evaluation: Evaluation, snapshot: Pro
 
 
 def sample(settings: Settings, persist: bool = True,
-           shared_dir: Path = SHARED_DIR, incident_mode: bool = False) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
+           shared_dir: Path = SHARED_DIR, incident_mode: bool = False,
+           observer: ProcessObserver | None = None) -> tuple[SystemMetrics, ProcessSnapshot, Evaluation]:
     state_path = settings.state_path / "state.json"
     state = load_state(state_path)
     newer = state.get("version", STATE_VERSION)
@@ -1190,6 +1192,12 @@ def sample(settings: Settings, persist: bool = True,
         "cpu_jiffies": next_cpu,
     }
     if persist:
+        if observer is not None:
+            try:
+                next_state['process_trends'] = observer.observe(snapshot, now, settings.interval_seconds)
+            except Exception as exc:
+                # Ancillary diagnostics must never prevent state, heartbeat or incident writes.
+                print(f"process observation error={type(exc).__name__}", flush=True)
         save_state(state_path, next_state)
         try:
             from .hostbridge import write_wsl_heartbeat
@@ -1461,6 +1469,7 @@ def _run_locked(settings: Settings) -> None:
     _log_config_warnings(settings)
     notify_systemd('READY=1')
     last_feed = time.monotonic()
+    observer = ProcessObserver()
     while not stopping:
         wake_event.clear()
         try:
@@ -1480,7 +1489,7 @@ def _run_locked(settings: Settings) -> None:
                 print(f"config reload error={type(exc).__name__}: {exc}", flush=True)
         started = time.monotonic()
         try:
-            metrics, snapshot, evaluation = sample(settings, incident_mode=True)
+            metrics, snapshot, evaluation = sample(settings, incident_mode=True, observer=observer)
             deliveries.update_settings(settings)
             deliveries.wake()
             last_history, last_disk_history = record_history(

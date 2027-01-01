@@ -1096,6 +1096,7 @@ class ControllerDB:
                 ts REAL NOT NULL,
                 service_id TEXT NOT NULL,
                 memory_bytes INTEGER NOT NULL,
+                generation TEXT,
                 PRIMARY KEY (ts, service_id)
             );
             CREATE INDEX IF NOT EXISTS idx_service_memory_ts
@@ -1113,6 +1114,8 @@ class ControllerDB:
                 detail_json TEXT
             );
         """)
+        if 'generation' not in {r[1] for r in conn.execute('PRAGMA table_info(service_memory)')}:
+            conn.execute('ALTER TABLE service_memory ADD COLUMN generation TEXT')
         conn.execute('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)', ('schema_version', SCHEMA_VERSION))
 
     def _import_legacy_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -1171,7 +1174,8 @@ class ControllerDB:
             ),
         )
 
-    def append_service_memory(self, ts: float, values: dict[str, int], retention_days: int = 14) -> None:
+    def append_service_memory(self, ts: float, values: dict[str, int], retention_days: int = 14,
+                              *, generations: dict[str, str] | None = None) -> None:
         if not values:
             return
         conn = _open_db(self.path)
@@ -1180,8 +1184,9 @@ class ControllerDB:
                 self._init_schema(conn)
                 self._import_legacy_if_needed(conn)
                 conn.executemany(
-                    'INSERT OR REPLACE INTO service_memory(ts, service_id, memory_bytes) VALUES (?,?,?)',
-                    [(ts, str(sid), int(mem)) for sid, mem in values.items() if _finite_int(mem) is not None],
+                    'INSERT OR REPLACE INTO service_memory(ts, service_id, memory_bytes, generation) VALUES (?,?,?,?)',
+                    [(ts, str(sid), int(mem), (generations or {}).get(sid))
+                     for sid, mem in values.items() if _finite_int(mem) is not None],
                 )
                 cutoff = ts - max(1, retention_days) * 86400
                 conn.execute('DELETE FROM service_memory WHERE ts < ?', (cutoff,))
@@ -1199,15 +1204,19 @@ class ControllerDB:
                 return []
             min_ts = ts_rows[-1]['ts']
             rows = conn.execute(
-                'SELECT ts, service_id, memory_bytes FROM service_memory WHERE ts >= ? ORDER BY ts ASC',
+                'SELECT * FROM service_memory WHERE ts >= ? ORDER BY ts ASC',
                 (min_ts,),
             ).fetchall()
         finally:
             conn.close()
-        grouped: dict[float, dict[str, int]] = {}
+        grouped: dict[float, dict] = {}
         for row in rows:
-            grouped.setdefault(float(row['ts']), {})[row['service_id']] = int(row['memory_bytes'])
-        return [{'timestamp': ts, 'services': services} for ts, services in sorted(grouped.items())][-limit:]
+            ts = float(row['ts'])
+            sample = grouped.setdefault(ts, {'timestamp': ts, 'services': {}})
+            sample['services'][row['service_id']] = int(row['memory_bytes'])
+            if 'generation' in row.keys() and row['generation']:
+                sample.setdefault('generations', {})[row['service_id']] = row['generation']
+        return list(grouped.values())[-limit:]
 
     def append_audit(self, record: dict, keep_rows: int = 2000) -> None:
         conn = _open_db(self.path)

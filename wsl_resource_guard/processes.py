@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 import os
+import math
 import errno
 from pathlib import Path
 import pwd
@@ -78,9 +79,9 @@ class ProjectUsage:
     mcp_rss_kib: int = 0
     mcp_count: int = 0
     cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_percent: float | None = None
 
-    def to_dict(self) -> dict[str, int | str]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -99,11 +100,12 @@ class SessionUsage:
     mcp_count: int = 0
     cgroup: str = ""
     cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_percent: float | None = None
     # Root is a long-running agent server rather than an interactive session.
     persistent: bool = False
     limits: dict[str, int | None] = field(default_factory=dict)
     projects: list[ProjectUsage] = field(default_factory=list)
+    session_id: str = ""
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -123,9 +125,9 @@ class McpUsage:
     swap_kib: int = 0
     process_count: int = 0
     cpu_jiffies: int = 0
-    cpu_percent: float = 0.0
+    cpu_percent: float | None = None
 
-    def to_dict(self) -> dict[str, int | float | str]:
+    def to_dict(self) -> dict[str, object]:
         return asdict(self)
 
 
@@ -639,46 +641,41 @@ def apply_cpu_rates(
     previous: dict,
     now: float,
     clock_ticks: int,
-) -> dict[str, dict[str, float]]:
-    """Set cpu_percent on sessions/projects/MCP groups; return the map to persist.
-
-    Rates are only computed when the root process age is continuous with the
-    stored entry, so a recycled PID never inherits another process's counters.
-    """
+) -> dict[str, dict[str, object]]:
+    """Only comparable root identities and monotonic counters yield a rate."""
+    from .identity import boot_id, process_identity
     if not isinstance(previous, dict):
         previous = {}
-    next_map: dict[str, dict[str, float]] = {}
+    next_map = {}
+    boot = boot_id()
 
-    def rate(key: str, age_seconds: float, jiffies: int) -> float:
-        next_map[key] = {"jiffies": jiffies, "age": age_seconds, "at": now}
+    def rate(key: str, ident: str, jiffies: int) -> float | None:
+        if not ident:
+            return None
+        next_map[key] = {"jiffies": jiffies, "id": ident, "at": now}
         prev = previous.get(key)
-        if not isinstance(prev, dict) or clock_ticks <= 0:
-            return 0.0
-        try:
-            elapsed = now - float(prev["at"])
-            expected_age = float(prev["age"]) + elapsed
-            delta = jiffies - int(prev["jiffies"])
-        except (TypeError, ValueError, KeyError):
-            return 0.0
-        if elapsed <= 0 or delta < 0:
-            return 0.0
-        if abs(age_seconds - expected_age) > max(10.0, elapsed * 0.25):
-            return 0.0
-        return delta / clock_ticks / elapsed * 100.0
+        if not isinstance(prev, dict) or prev.get("id") != ident or clock_ticks <= 0:
+            return None
+        if type(prev.get("at")) not in (int, float) or type(prev.get("jiffies")) is not int:
+            return None
+        elapsed = now - prev["at"]
+        if not math.isfinite(elapsed) or elapsed <= 0 or not 0 <= prev["jiffies"] <= jiffies:
+            return None
+        return (jiffies - prev["jiffies"]) / clock_ticks / elapsed * 100.0
 
-    # session.projects and project_usage share the same ProjectUsage objects.
     for session in snapshot.sessions:
-        session.cpu_percent = rate(str(session.root_pid), session.age_seconds, session.cpu_jiffies)
+        root = snapshot.processes.get(session.root_pid)
+        if root is not None:
+            session.session_id = process_identity(root, boot)
+        session.cpu_percent = rate(str(session.root_pid), session.session_id, session.cpu_jiffies)
         for project in session.projects:
             project.cpu_percent = rate(
-                f"{session.root_pid}:{project.project}",
-                session.age_seconds,
-                project.cpu_jiffies,
+                f"{session.root_pid}:{project.project}", session.session_id, project.cpu_jiffies,
             )
     for group in snapshot.mcp_groups:
-        group.cpu_percent = rate(
-            f"mcp:{group.root_pid}", group.age_seconds, group.cpu_jiffies
-        )
+        root = snapshot.processes.get(group.root_pid)
+        ident = process_identity(root, boot) if root else ""
+        group.cpu_percent = rate(f"mcp:{group.root_pid}", ident, group.cpu_jiffies)
     return next_map
 
 
