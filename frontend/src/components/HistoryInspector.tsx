@@ -13,7 +13,9 @@ function stamp(at: number) {
 
 function delta(value?: number | null) {
   if (value == null) return '—';
-  return (value > 0 ? '+' : value < 0 ? '−' : '') + fmtGiBFromKiB(Math.abs(value));
+  if (value === 0) return '0 MiB';
+  const magnitude = Math.abs(value);
+  return (value > 0 ? '+' : '−') + (magnitude < 1024 ? magnitude + ' KiB' : fmtGiBFromKiB(magnitude));
 }
 
 function Stat({ title, value }: { title: string; value: string }) {
@@ -24,6 +26,9 @@ function Moment({ detail, pin }: { detail: MomentDetail; pin: (at: number) => vo
   const [tab, setTab] = useState<'sessions' | 'projects' | 'mcp'>('sessions');
   const m = detail.metrics;
   const host = m?.host_memory;
+  const status = m?.host_status;
+  const hostLabel = status === 'unavailable' ? 'Windows 미제공'
+    : status && status !== 'ok' ? 'Windows 수집 실패' : 'Windows 관측 ' + fmtTime(host?.observed_at);
   const commit = host?.commit_limit_bytes && host.commit_used_bytes != null
     ? fmtPercent(100 * host.commit_used_bytes / host.commit_limit_bytes) : '—';
   const rate = (n?: number | null) => n == null ? '—' : n.toFixed(1);
@@ -60,8 +65,9 @@ function Moment({ detail, pin }: { detail: MomentDetail; pin: (at: number) => vo
             <Stat title="Swap 입출력 · MiB/분" value={rate(m.swap_in_mib_per_minute) + ' / ' + rate(m.swap_out_mib_per_minute)} />
             <Stat title="OOM 누적" value={String(m.oom_kills ?? '—')} />
           </div>
-          <p class="small muted">Windows 관측 {fmtTime(host?.observed_at)} · vmmem 관측 {fmtTime(m.vmmem_observed_at)}
-            {host && !host.commit_source && ' · 커밋 출처 미확인'}</p>
+          <p class="small muted">{hostLabel} · vmmem 마지막 관측 {fmtTime(m.vmmem_observed_at)}
+            {host?.commit_used_bytes != null && !host.commit_source && ' · 커밋 출처 미확인'}
+            {host?.commit_source === 'cim' && ' · PowerShell CIM'}</p>
           {!!detail.captures?.length && (
             <label class="capture-pick">사건 전후 고해상도 표본
               <select class="input" value={detail.captures.includes(detail.timestamp!) ? String(detail.timestamp) : ''}

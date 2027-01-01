@@ -126,6 +126,7 @@ export interface MetricsData {
   disks?: DiskRow[];
   host?: HostSnapshot | null;
   gpu?: GpuSnapshot | null;
+  host_status?: string | null;
   host_memory?: HostSnapshot['memory'] & { observed_at?: number | null };
   gpu_summary?: {
     util_percent?: number | null;
@@ -413,6 +414,8 @@ export interface HistorySample {
   samples?: number;
   cadence?: number;
   gap_before?: boolean;
+  gap_reason?: 'interval' | 'boot' | null;
+  legacy_aggregate?: boolean;
   bounds?: Record<string, { min: number; max: number; min_at: number; max_at: number }>;
   events?: Array<{ kind: string; at: number; increase?: number }>;
   timestamp: number;

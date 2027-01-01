@@ -1608,7 +1608,8 @@ p {
 .chart-area.s-7 { fill: var(--c-7); }
 .chart-band { opacity: .24; }
 .chart-pin { stroke: var(--accent); stroke-width: 2; }
-.chart-event { color: var(--warn); }
+.chart-crosshair, .chart-pin, .chart-zoom-box { pointer-events: none; }
+.chart-event { color: var(--warn); cursor: pointer; }
 .chart-event.tone-crit { color: var(--crit); }
 .chart-event line { stroke: currentColor; stroke-dasharray: 3 4; opacity: .48; }
 .chart-event circle { fill: currentColor; }

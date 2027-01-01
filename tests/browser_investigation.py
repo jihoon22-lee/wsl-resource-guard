@@ -1,4 +1,4 @@
-"""Offline Chromium drilldown using the built UI, CSP and real SQLite readers."""
+"""Offline desktop and touch drilldown using the built UI, CSP and real SQLite readers."""
 import argparse
 from pathlib import Path
 import tempfile
@@ -33,10 +33,10 @@ def seed(home):
                     sessions[0]['rss_kib'] = 5 * 2**20
                 db._insert_resource_row(conn, {
                     'timestamp': ts, 'severity': 'critical', 'cadence': 60,
-                    'reasons': ['E: 디스크 여유 2.7%'] + (['OOM kill 1건 발생'] if i == 196 else []),
+                    'reasons': ['D: 디스크 여유 5.0%'] + (['OOM kill 1건 발생'] if i == 196 else []),
                     'metrics': {'mem_available_kib': (2 if i == 196 else 8 + (i % 5) / 2) * 2**20,
                                 'swap_total_kib': 8 * 2**20, 'swap_free_kib': (i % 3 + 2) * 2**20,
-                                'psi_some_avg60': 15 if i == 197 else i % 7, 'psi_full_avg60': (i % 6) * .4,
+                                'psi_some_avg60': 15 if i == 197 else 2 + i % 7, 'psi_full_avg60': (i % 6) * .4,
                                 'oom_kills': int(i >= 196), 'swap_in_mib_per_minute': 0, 'swap_out_mib_per_minute': 3,
                                 'host_memory': {'observed_at': ts - 10, 'commit_source': 'performance_info',
                                                 'commit_used_bytes': 23 * 2**30, 'commit_limit_bytes': 40 * 2**30,
@@ -99,6 +99,10 @@ def check(browser, home, path, peak, mobile, screenshots):
     assert (chart.locator('.chart-line').first.get_attribute('d') or '').count('M') >= 2
     expect(page.locator('#chart-attribution .chart-line')).to_have_count(8)
     expect(page.locator('#history-heatmap')).to_be_visible()
+    heatmap = page.locator('#history-heatmap')
+    heatmap.get_by_role('button', name='경보 발생', exact=True).click()
+    expect(heatmap.locator('button[title$="· 1건"]').first).to_be_enabled()
+    heatmap.get_by_role('button', name='메모리 압력', exact=True).click()
     expect(page.locator('.event-chip', has_text='OOM')).to_have_count(1)
     if not mobile:
         chart.hover()
@@ -112,6 +116,7 @@ def check(browser, home, path, peak, mobile, screenshots):
     assert queries[-1]['at'] == peak
     expect(inspector.locator('tbody tr').first).to_contain_text('5.00 GiB')
     expect(inspector).to_contain_text('31.0 GiB')
+    expect(inspector).to_contain_text('+100 KiB')
     expect(inspector.locator('a[href*="target"]')).to_have_count(0)
     inspect('moment')
     if mobile:
@@ -127,6 +132,30 @@ def check(browser, home, path, peak, mobile, screenshots):
     expect(inspector.locator('.detail-stats')).to_be_visible()
     page.wait_for_function("document.querySelector('#history-inspector .detail-stats')?.textContent.includes('15.0%')")
     assert queries[-1]['at'] == peak + 60
+    inspector.get_by_role('button', name='실시간 복귀').click()
+    expect(inspector).to_have_count(0)
+    # The event in the PSI chart precedes that bucket's PSI maximum.
+    marker = page.locator(f'#chart-psi [data-event-at="{peak}"] circle').last
+    marker.tap() if mobile else marker.click()
+    expect(inspector.locator('.detail-stats')).to_be_visible()
+    assert queries[-1]['at'] == peak, 'event was mistaken for the closest line'
+    inspector.get_by_role('button', name='실시간 복귀').click()
+    expect(inspector).to_have_count(0)
+    # Pick the lowest rendered RAM coordinate, independent of plot dimensions.
+    chart.scroll_into_view_if_needed()
+    point = chart.locator('.chart-line').first.evaluate(r"""line => {
+        const pts = Array.from(line.getAttribute('d').matchAll(/[ML]([.\d]+) ([.\d]+)/g));
+        const [,x,y] = pts.sort((a,b) => Number(b[2])-Number(a[2]))[0];
+        const pos = new DOMPoint(Number(x), Number(y)).matrixTransform(line.getScreenCTM());
+        return [pos.x, pos.y];
+    }""")
+    if mobile:
+        page.touchscreen.tap(*point)
+    else:
+        page.mouse.click(*point)
+    expect(inspector.locator('.detail-stats')).to_be_visible()
+    assert queries[-1]['at'] == peak, 'RAM low point must select the actual sample'
+    expect(inspector.locator('tbody tr').first).to_contain_text('project-0')
     inspector.get_by_role('button', name='실시간 복귀').click()
     expect(inspector).to_have_count(0)
     if mobile:

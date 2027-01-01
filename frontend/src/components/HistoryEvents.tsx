@@ -51,7 +51,8 @@ interface Hour {
   starts: number;
 }
 
-export function HourMap({ samples, incidents, pin }: {
+export function HourMap({ samples, incidents, pin, countsAvailable }: {
+  countsAvailable: boolean;
   samples: HistorySample[];
   incidents: IncidentRow[];
   pin: (at: number) => void;
@@ -96,6 +97,7 @@ export function HourMap({ samples, incidents, pin }: {
         <div class="btn-group">
           {['메모리 압력', '경보 발생'].map((label, i) => (
             <button class={`btn btn-sm ${alerts === !!i ? 'btn-primary' : 'btn-secondary'}`} key={label}
+              disabled={!!i && !countsAvailable}
               aria-pressed={alerts === !!i} onClick={() => setAlerts(!!i)}>{label}</button>
           ))}
         </div>
@@ -107,7 +109,7 @@ export function HourMap({ samples, incidents, pin }: {
         <tbody>{[...days].map(([day, row]) => (
           <tr key={day}><th scope="row">{day}</th>
             {row.map((cell, hour) => {
-              const value = alerts ? cell?.starts : cell?.pressure;
+              const value = alerts ? (countsAvailable ? cell?.starts : undefined) : cell?.pressure;
               const text = `${day} ${hour}시 · ${value == null ? '미관측' : alerts ? value + '건' : fmtPercent(value)}`;
               return <td key={hour}><button type="button" title={text} aria-label={text}
                 class={value == null ? 'missing' : 'level-' + Math.ceil((value / max) * 5)}

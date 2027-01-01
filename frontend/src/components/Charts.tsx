@@ -117,6 +117,7 @@ export function TimeSeriesChart({
 }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const [dragStartTs, setDragStartTs] = useState<number | null>(null);
+  const markerAt = useRef<number | null>(null);
   const [dragEndTs, setDragEndTs] = useState<number | null>(null);
 
   const [tMin, tMax] = domain;
@@ -183,9 +184,9 @@ export function TimeSeriesChart({
   const pointerToTs = (clientX: number): number | null => {
     const svg = svgRef.current;
     if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    if (!rect.width) return null;
-    const svgX = ((clientX - rect.left) / rect.width) * W;
+    const transform = svg.getScreenCTM();
+    if (!transform?.a) return null;
+    const svgX = (clientX - transform.e) / transform.a;
     const clampedX = Math.max(padL, Math.min(W - padR, svgX));
     return tMin + ((clampedX - padL) / plotW) * tSpan;
   };
@@ -200,6 +201,8 @@ export function TimeSeriesChart({
 
   const handleDown = (e: PointerEvent) => {
     if ((!onPin && !onZoomRange) || !e.isPrimary || e.button !== 0) return;
+    const marker = (e.target as Element).closest('[data-event-at]');
+    markerAt.current = marker ? Number(marker.getAttribute('data-event-at')) : null;
     svgRef.current?.setPointerCapture(e.pointerId);
     const ts = pointerToTs(e.clientX);
     if (ts !== null) {
@@ -221,9 +224,12 @@ export function TimeSeriesChart({
     endDrag();
     if (onZoomRange && b - a >= Math.max(5, (tSpan * 8) / plotW)) {
       onZoomRange(a, b);
+    } else if (onPin && markerAt.current != null) {
+      onPin(markerAt.current);
     } else if (onPin && svgRef.current) {
-      const rect = svgRef.current.getBoundingClientRect();
-      const clickY = ((e.clientY - rect.top) / rect.height) * H;
+      const transform = svgRef.current.getScreenCTM();
+      if (!transform?.d) return;
+      const clickY = (e.clientY - transform.f) / transform.d;
       let distance = Infinity;
       let selected = ts;
       for (const s of series) {
@@ -395,7 +401,7 @@ export function TimeSeriesChart({
           ))}
 
           {markers.filter((m) => m.ts >= tMin && m.ts <= tMax).map((m, i) => (
-            <g class={`chart-event tone-${m.tone}`} key={m.ts + '-' + i}>
+            <g data-event-at={m.ts} class={`chart-event tone-${m.tone}`} key={m.ts + '-' + i}>
               <title>{m.title}</title>
               <line x1={xOf(m.ts)} y1={padT} x2={xOf(m.ts)} y2={padT+plotH} />
               <circle cx={xOf(m.ts)} cy={padT} r="3" />

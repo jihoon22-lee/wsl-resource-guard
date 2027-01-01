@@ -7,7 +7,7 @@ import { fmtGiBFromKiB, fmtPercent, fmtTime, KIB_PER_GIB, severityLabel } from '
 import { currentRoute, navigate } from '../router';
 import {
   attributionData, historyData, historyRange, incidentsData, loadTimelineData, monitorData,
-  timelineIssue, timelineLoading,
+  timelineIssue, timelineLoading, timelineIncidentsAvailable,
 } from '../store';
 import type { HistorySample, MetricsData } from '../types';
 
@@ -79,7 +79,10 @@ export function HistoryExplorer() {
   const incidents = incidentsData.value?.incidents || [];
   const thresholds = monitorData.value?.thresholds || {};
   const step = RANGES.find(([key]) => key === range)?.[2] ?? 60;
-  const aggregated = samples.some((s) => (s.samples ?? 1) > 1);
+  const legacy = !!samples[0]?.legacy_aggregate;
+  const aggregated = legacy || samples.some((s) => (s.samples ?? 1) > 1);
+  const restarts = samples.filter((s) => s.gap_reason === 'boot').length;
+  const gaps = samples.filter((s) => s.gap_before && s.gap_reason !== 'boot').length;
 
   useEffect(() => {
     if (Number.isFinite(at) && at > 0) {
@@ -158,8 +161,8 @@ export function HistoryExplorer() {
   const markers = useMemo(() => markersFor(samples, incidents, domain), [samples, incidents, domain[0], domain[1]]);
   const selectedRange: [number, number] | null = selection && 'start' in selection
     ? [selection.start, selection.end] : null;
-  const shared = { domain, hoverTs, onHoverTs: setHoverTs, onZoomRange: chooseRange,
-    onPin: pin, pinnedTs: pinned, markers, selectedRange };
+  const shared = { domain, hoverTs, onHoverTs: setHoverTs, onZoomRange: legacy ? undefined : chooseRange,
+    onPin: legacy ? undefined : pin, pinnedTs: pinned, markers, selectedRange };
   const gib = (v: number) => v.toFixed(2) + ' GiB';
   const subset = samples.filter((s) => s.timestamp >= domain[0] && (s.bucket_start ?? s.timestamp) <= domain[1]);
   const onlyRecent = range === '10m';
@@ -177,21 +180,21 @@ export function HistoryExplorer() {
           {(host || gpu || commit) && <button class="btn btn-sm btn-secondary" aria-pressed={showHost}
             onClick={() => setShowHost(!showHost)}>Windows · GPU {showHost ? '숨기기' : '표시'}</button>}
           {zoom && <button class="btn btn-sm btn-secondary" onClick={() => setZoom(null)}>확대 초기화</button>}
-          <button class="btn btn-sm btn-secondary" disabled={!samples.length || domain[1] - domain[0] > 14 * 86400}
+          <button class="btn btn-sm btn-secondary" disabled={legacy || !samples.length || domain[1] - domain[0] > 14 * 86400}
             onClick={() => { chooseRange(...domain); revealChart(); }}>구간 분석</button>
         </div>
       </div>
       {timelineIssue.value && <StatusNote tone="warn" text={timelineIssue.value} />}
       <div class="chart-context">
         <span>{timelineLoading.value ? '불러오는 중…' : selection ? '선택 고정' : zoom ? '확대 중' : '자동 갱신'}</span>
-        <span>{onlyRecent ? '최근 10분 · 수집 주기별 표본' : aggregated ? '음영은 구간 최저~최고 · RAM은 최저점, 나머지는 최고점의 실제 시각' : '정기 관측 표본'}</span>
-        <span>클릭·탭으로 시점 고정 · 드래그로 구간 선택</span>
+        <span>{legacy ? '이전 형식의 구간 집계 · 극값 발생 시각 미제공' : onlyRecent ? '최근 10분 · 수집 주기별 표본' : aggregated ? '음영은 구간 최저~최고 · RAM은 최저점, 나머지는 최고점의 실제 시각' : '정기 관측 표본'}</span>
+        {!legacy && <span>클릭·탭으로 시점 고정 · 드래그로 구간 선택</span>}
       </div>
       {!samples.length && !timelineLoading.value && <StatusNote text={onlyRecent ? '최근 표본이 없습니다. 새 Guard가 수집 중인지 확인하세요.' : '이 기간에 관측된 이력이 없습니다.'} />}
-      {samples.some((s) => s.gap_before) && <StatusNote text="관측 중단 또는 부팅 경계가 있습니다. 공백 양쪽의 값을 이어 그리지 않습니다." />}
+      {gaps + restarts > 0 && <StatusNote text={`관측 공백 ${gaps}회 · 부팅 경계 ${restarts}회 · 경계 양쪽의 값을 이어 그리지 않습니다.`} />}
       <div class={`history-grid${selection ? ' is-inspecting' : ''}`}>
         <div class="history-plots">
-          <EventStrip markers={markers} pin={pinFromList} />
+          {!legacy && <EventStrip markers={markers} pin={pinFromList} />}
           <TimeSeriesChart {...shared} id="chart-ram" title="가용 RAM" unit="GiB" series={lines.ram}
             thresholds={levels(thresholds.warning_available_gib, thresholds.critical_available_gib, ' GiB')} formatVal={gib} />
           <TimeSeriesChart {...shared} id="chart-psi" title="메모리 압력 · 60초 평균" unit="%" series={series.psi}
@@ -204,7 +207,7 @@ export function HistoryExplorer() {
             series={lines.gpu} />}
           {!!projects.length && <TimeSeriesChart {...shared} id="chart-attribution" title="프로젝트별 RSS · 구간 평균" unit="GiB"
             series={projects} stacked formatVal={gib} />}
-          {step >= 120 && <HourMap samples={samples} incidents={incidents} pin={pinFromList} />}
+          {step >= 120 && !legacy && <HourMap countsAvailable={timelineIncidentsAvailable.value} samples={samples} incidents={incidents} pin={pinFromList} />}
         </div>
         {selection && <HistoryInspector selection={selection} pin={pin} close={() => resume()} incidents={incidents}
           zoom={(a, b) => setZoom([a, b])} />}
@@ -213,7 +216,7 @@ export function HistoryExplorer() {
         <section class="card">
           <div class="card-head">
             <h2>{aggregated ? '최근 집계 구간' : '최근 표본'}</h2>
-            <span class="small muted">각 값을 누르면 해당 표본으로 이동합니다.</span>
+            <span class="small muted">{legacy ? '이전 형식의 대표값입니다.' : '각 값을 누르면 해당 표본으로 이동합니다.'}</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -233,6 +236,7 @@ export function HistoryExplorer() {
                       const value = s.metrics[key];
                       const ramMetric = key === 'mem_available_kib';
                       const ts = s.bounds?.[key]?.[ramMetric ? 'min_at' : 'max_at'] ?? s.timestamp;
+                      if (legacy) return <td key={key} class="num mono">{ramMetric ? fmtGiBFromKiB(value) : fmtPercent(value, 2)}</td>;
                       return <td key={key} class="num mono">{value == null ? '—' :
                         <button class="btn btn-ghost btn-sm metric-link" onClick={() => pinFromList(ts)}>
                           {ramMetric ? fmtGiBFromKiB(value) : fmtPercent(value, 2)}
