@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -27,6 +28,7 @@ from .metrics import KIB_PER_GIB, SystemMetrics, read_system_metrics
 from .notifications import SKIPPED_DETAILS, Notifier, NotificationResult
 from .processes import ProcessSnapshot, SessionUsage, apply_cpu_rates, build_snapshot, process_start_ticks
 from .trends import ProcessObserver
+from .recent import RecentSamples
 from .reporting import build_html_report, build_text_report, collect_resource_rows
 
 
@@ -735,12 +737,20 @@ def _history_metrics(metrics: SystemMetrics) -> dict:
 
 
 def _history_record(metrics: SystemMetrics, snapshot: ProcessSnapshot, evaluation: Evaluation) -> dict[str, object]:
+    from .timeline import condition_kind
     return {
         "timestamp": metrics.timestamp,
         "severity": evaluation.severity,
         "reasons": evaluation.reasons,
         "observations": evaluation.observations,
         "pending_reasons": evaluation.pending_reasons,
+        "events": sorted({condition_kind(c['key']) for c in evaluation.conditions}),
+        "mcp_groups": [
+            {key: value for key, value in g.to_dict().items()
+             if key in ('root_pid', 'session_root_pid', 'root_name', 'project', 'provider',
+                        'rss_kib', 'swap_kib', 'process_count', 'cpu_percent')}
+            for g in snapshot.mcp_groups[:64]
+        ],
         "metrics": _history_metrics(metrics),
         "sessions": [session.to_dict() for session in snapshot.sessions],
         "mcp_rss_kib": snapshot.mcp_rss_kib,
@@ -1221,15 +1231,23 @@ def record_history(
     evaluation: Evaluation,
     last_history: float,
     last_disk_history: float,
+    recent: RecentSamples | None = None,
 ) -> tuple[float, float]:
-    """Append due history records to SQLite WAL; return updated (last_history, last_disk_history)."""
-    if metrics.timestamp - last_history >= settings.history_interval_seconds:
-        append_history(
-            settings.state_path,
-            _history_record(metrics, snapshot, evaluation),
-            settings.retention_days,
-        )
+    """Keep regular and incident sampling independent of notification delivery."""
+    from .identity import boot_id
+    due = metrics.timestamp - last_history >= settings.history_interval_seconds or metrics.timestamp < last_history
+    if due or recent is not None:
+        record = _history_record(metrics, snapshot, evaluation)
+    if due:
+        record['cadence'] = math.ceil(settings.history_interval_seconds / settings.interval_seconds) * settings.interval_seconds
+        record['boot_ref'] = boot_id() or None
+        append_history(settings.state_path, record, settings.retention_days)
         last_history = metrics.timestamp
+    if recent is not None:
+        try:
+            recent.observe(settings, record, evaluation.conditions)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            print(f"recent history error={type(exc).__name__}", flush=True)
     if metrics.disks and metrics.timestamp - last_disk_history >= DISK_HISTORY_INTERVAL_SECONDS:
         append_disk_history(settings.state_path, metrics, settings.retention_days)
         last_disk_history = metrics.timestamp
@@ -1470,6 +1488,7 @@ def _run_locked(settings: Settings) -> None:
     notify_systemd('READY=1')
     last_feed = time.monotonic()
     observer = ProcessObserver()
+    recent = RecentSamples()
     while not stopping:
         wake_event.clear()
         try:
@@ -1493,7 +1512,7 @@ def _run_locked(settings: Settings) -> None:
             deliveries.update_settings(settings)
             deliveries.wake()
             last_history, last_disk_history = record_history(
-                settings, metrics, snapshot, evaluation, last_history, last_disk_history
+                settings, metrics, snapshot, evaluation, last_history, last_disk_history, recent
             )
             if should_log_sample(
                 evaluation.severity, last_logged_severity, time.time(), last_logged_at

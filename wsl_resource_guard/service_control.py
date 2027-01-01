@@ -1690,6 +1690,8 @@ class Controller:
         """7d/14d use 30/60-minute buckets and take seconds to rebuild from
         days of JSONL; 5 minutes of reuse is invisible at that resolution."""
         from .history import HISTORY_RANGES
+        if key == '10m':
+            return 4
         return 300 if HISTORY_RANGES[key][1] >= 1800 else 60
 
     def history(self, range_key: str = '3h') -> list:
@@ -1964,6 +1966,13 @@ class Controller:
             return self.monitor(request.get('force') is True)
         if op == 'history':
             return self.history(str(request.get('range', '3h')))
+        if op == 'history-detail':
+            from .investigation import validate_detail
+            try:
+                args = validate_detail({k: v for k, v in request.items() if k != 'op'})
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
+            return self._owner_read('history-detail', args)
         if op == 'alerts':
             return self.alert_episodes()
         if op == 'attribution':

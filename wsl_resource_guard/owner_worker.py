@@ -91,6 +91,10 @@ class OwnerData:
 
     def history(self, range_key: str = '3h') -> list:
         from .history import HISTORY_RANGES, read_history, read_history_downsampled
+        from .storage import OwnerHistoryDB
+        if range_key == '10m':
+            from .recent import read_recent, recent_chart
+            return recent_chart(read_recent(self._state_path(), time.time()))
         if range_key not in HISTORY_RANGES:
             range_key = '3h'
         seconds, bucket = HISTORY_RANGES[range_key]
@@ -103,16 +107,36 @@ class OwnerData:
         # access is synchronized. Each range keeps its own entry, so clients
         # viewing different ranges do not evict each other.
         since = time.time() - seconds
-        if bucket:
-            result = read_history_downsampled(self._state_path(), since, bucket)
+        path = self._state_path()
+        if OwnerHistoryDB.exists(path):
+            result = OwnerHistoryDB(path).query_chart(since, bucket)
+        elif bucket:
+            result = read_history_downsampled(path, since, bucket)
         else:
-            result = read_history(self._state_path(), since, limit=1800)
+            result = read_history(path, since, limit=1800)
         with self._history_lock:
             self._history_cache[range_key] = (time.monotonic(), result)
         return result
 
     def attribution(self, range_key: str = '3h') -> dict:
         from .history import HISTORY_RANGES, memory_attribution
+        if range_key == '10m':
+            from .investigation import project_totals
+            from .recent import read_recent
+            frames = read_recent(self._state_path(), time.time())
+            rows = [{'timestamp': r['timestamp'], 'projects': project_totals(r)}
+                    for r in frames if not r.get('truncated')]
+            peaks = {}
+            for row in rows:
+                for name, rss in row['projects'].items():
+                    peaks[name] = max(peaks.get(name, 0), rss)
+            keys = sorted(peaks, key=peaks.get, reverse=True)[:7]
+            if len(peaks) > len(keys):
+                for row in rows:
+                    projects = row['projects']
+                    projects['기타'] = sum(projects.pop(k) for k in list(projects) if k not in keys)
+                keys.append('기타')
+            return {'keys': keys, 'rows': rows}
         if range_key not in HISTORY_RANGES:
             range_key = '3h'
         seconds, bucket = HISTORY_RANGES[range_key]
@@ -260,7 +284,7 @@ class OwnerData:
 
 
 def dispatch(operation: str, args: dict, reader=None):
-    allowed = {'context', 'history', 'attribution', 'session-history', 'alerts',
+    allowed = {'context', 'history', 'history-detail', 'attribution', 'session-history', 'alerts',
                'disks', 'settings', 'config-result', 'gone-endpoints', 'logs',
                'incidents', 'task-metadata', 'paseo-health', 'simulate'}
     if operation not in allowed or not isinstance(args, dict):
@@ -281,6 +305,9 @@ def dispatch(operation: str, args: dict, reader=None):
         return probe(reader.home)
     if operation == 'context':
         return reader.context()
+    if operation == 'history-detail':
+        from .investigation import history_detail
+        return history_detail(reader._state_path(), args)
     if operation in ('history', 'attribution'):
         from .history import HISTORY_RANGES
         key = args.get('range', '3h')

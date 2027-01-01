@@ -128,6 +128,7 @@ CONFIG_RULES: dict[str, tuple[str, float, float, str]] = {
     "stale_session_hours": ("float", 1, 720, "오래된 세션 표시 기준 (시간)"),
     "interval_seconds": ("int", 5, 600, "샘플링 주기 (초)"),
     "history_interval_seconds": ("int", 10, 86400, "이력 기록 주기 (초)"),
+    "incident_samples_enabled": ("bool", 0, 0, "사건 전후 2분 고해상도 이력 보존"),
     "retention_days": ("int", 1, 365, "이력 보존 일수"),
     "reminder_cooldown_seconds": ("int", 60, 604800, "Warning 재알림 간격 (초)"),
     "critical_reminder_seconds": ("int", 60, 86400, "Critical 재알림 간격 · 푸시/토스트 (초)"),
@@ -258,6 +259,7 @@ CONFIG_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("수집·보존", (
         "interval_seconds",
         "history_interval_seconds",
+        "incident_samples_enabled",
         "retention_days",
         "disk_refresh_seconds",
         "host_memory_refresh_seconds",
@@ -644,6 +646,7 @@ def write_config_batch(
 class Settings:
     interval_seconds: int = 15
     history_interval_seconds: int = 60
+    incident_samples_enabled: bool = True
     retention_days: int = 14
     reminder_cooldown_seconds: int = 21600
     critical_reminder_seconds: int = 900

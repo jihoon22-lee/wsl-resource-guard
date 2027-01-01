@@ -31,6 +31,18 @@ class WebTests(unittest.TestCase):
     def token(self):
         return self.get('/api/bootstrap').json()['csrf']
 
+    def test_history_detail_is_fixed_read_only_and_bounded(self):
+        url = '/api/history/detail'
+        self.assertEqual(self.get(url + '?at=123.5', headers={}).status_code, 403)
+        for query in ('', '?at=nan', '?start=2&end=1', '?start=1&end=1300000',
+                      '?at=1&at=2', '?at=1&target=foo', '?at=1&start=1&end=2'):
+            self.assertEqual(self.get(url + query).status_code, 400)
+        self.control.assert_not_called()
+        self.assertEqual(self.get(url + '?at=123.5').status_code, 200)
+        self.control.assert_called_once_with({'op': 'history-detail', 'at': 123.5})
+        self.assertEqual(self.get(url + '?start=1&end=60').status_code, 200)
+        self.control.assert_called_with({'op': 'history-detail', 'start': 1, 'end': 60})
+
     def test_missing_identity_is_denied(self):
         self.assertEqual(self.get('/api/services', headers={}).status_code, 403)
         self.control.assert_not_called()
