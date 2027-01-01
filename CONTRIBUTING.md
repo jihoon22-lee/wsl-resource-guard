@@ -8,20 +8,27 @@ uv sync --locked --extra web --group dev --no-build --no-install-project --no-py
 uv run --locked --no-sync python scripts/dependency_profiles.py
 .venv/bin/python -m playwright install --with-deps chromium webkit
 .venv/bin/python scripts/ci_unit.py
-node --check wsl_resource_guard/web/app.js
-node --check wsl_resource_guard/web/investigate.js
+(cd frontend && pnpm install --frozen-lockfile && pnpm typecheck && pnpm build && pnpm test)
+(cd windows-agent && go test ./...)
+node --check wsl_resource_guard/web/sw.js
 node tests/worker_notifications.js
 .venv/bin/python tests/browser_offline.py
+.venv/bin/python tests/browser_investigation.py --browser chromium
+.venv/bin/python tests/browser_investigation.py --browser webkit
 .venv/bin/python tests/browser_review_scenarios.py --browser chromium
 .venv/bin/python tests/browser_review_scenarios.py --browser webkit
 .venv/bin/python tests/browser_actionable.py --browser chromium
 .venv/bin/python tests/browser_actionable.py --browser webkit
 .venv/bin/python tests/browser_scale.py --iterations 1
-.venv/bin/python tests/gunicorn_transport.py -q
+.venv/bin/python tests/uvicorn_transport.py -q
 ```
 
-전체 CI profile은 Flask·cryptography가 필요하며 예상하지 못한 skip을 실패로 처리합니다.
+전체 CI profile은 Starlette·Uvicorn·cryptography가 필요하며 예상하지 못한 skip을 실패로 처리합니다.
 실제 controller나 개인 Tailnet을 사용하는 integration/browser 스크립트는 격리 환경을 명시적으로 준비한 경우에만 실행합니다.
+
+일반 사용자로 `.venv/bin/python tests/benchmark_investigation.py`를 실행하면 임시 SQLite에 14일 분량의 1분 표본을 만들고 1회 예열 후 시점과 구간을 각각 40회 측정합니다. JSON의 `before`는 목표 상한 200ms, `after`는 p50 또는 p95 실측값입니다. ASGI TestClient, 컨트롤러 분기와 상주 소유자 worker를 포함하고 실제 Tailnet 전송과 렌더링은 제외합니다. `bytes_by_day`는 1·7·14일 시점의 SQLite 페이지 크기 합입니다.
+
+Windows 실측 검사는 `windows-agent` 아래의 `go test -c -o wrg-pdh-check.exe ./internal/collector`로 만든 64비트 테스트 실행 파일을 Windows에서 `WRG_CHECK_PDH=1`과 `-test.run ^TestLivePerformanceCounters$ -test.v`로 실행합니다. 같은 이름의 프로세스가 없도록 별도 이름을 씁니다. 이 검사는 시스템 Commit과 테스트 프로세스 자신의 Private Working Set을 PDH와 비교하며 설치된 에이전트 디렉터리에 쓰지 않습니다. 측정이 끝나면 테스트 실행 파일을 지웁니다.
 
 `browser_review_scenarios.py`는 과거 결함 진단을 정상 동작을 요구하는 회귀 검사로 전환한 스크립트입니다. 서비스 워커는 이 fixture context에서 차단해 요청이 실제 네트워크로 빠지지 않게 하며 Push/worker 검증은 기존 별도 검사와 구분합니다.
 규모 검사는 서비스 50/500개·세션 200/2,000개·14일 이력을 사용합니다. `--iterations 20`과 `--browser webkit`으로 p95를 추가 측정할 수 있습니다. 출력의 `within_target=false`는 성능 목표 미달이며 기능 검사의 성공과 별개입니다. CI는 장비별 시간 목표를 강제하지 않지만 데이터·대상·오류·레이아웃 assertion은 반드시 통과해야 합니다.

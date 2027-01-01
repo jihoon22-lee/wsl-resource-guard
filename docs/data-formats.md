@@ -28,7 +28,8 @@
 | `psi_alert`, `psi_normal_since` | PSI 경보의 독립 유지 상태 |
 | `host_unobservable_since` | Windows 호스트 관측 실패가 연속 시작된 시각 (N11 경보 판단용) |
 | `metrics` | 아래 "자원 값" |
-| `sessions`, `mcp_rss_kib`, `mcp_count`, `mcp_process_count`, `cpu_jiffies` | LLM 세션·MCP 트리 집계와 CPU 사용률 계산용 누적값 |
+| `sessions`, `mcp_rss_kib`, `mcp_count`, `mcp_process_count`, `cpu_jiffies` | LLM 세션·MCP 트리 집계와 CPU 사용률 계산용 누적값. CPU 기준값은 대상별 `id`, `jiffies`, `age`, `at`입니다. 최초 관측·신원 변경·장기 공백·카운터 누락 또는 감소 시 `cpu_percent`는 null입니다 |
+| `process_trends` | 선택한 세션의 관찰 요약. `observed_at`, 세션 신원별 `sessions`(최초·최근 수치, 관측 횟수, 자식 생성·이탈 수, 증가 근거), `residual`(부모가 종료된 뒤 CPU를 쓰지 않은 동일 실행군)입니다. 관찰하지 못한 항목은 생략하거나 null을 씁니다 |
 | `notified_severity`, `notified_reasons`, `last_alert`, `last_email_status`, `last_email_success`, `last_email_hour_slot`, `last_channel_errors` | 하위 호환 유지 필드. 상시 Guard의 알림은 `incidents.json`과 `delivery.json`을 씁니다 |
 
 자원 값(`metrics`)의 필드:
@@ -43,19 +44,19 @@
 | `vmmem_bytes`, `vmmem_observed_at`, `vmmem_attempted_at` | Windows가 본 WSL VM 작업 집합과 관측·시도 시각. `host`의 값에서 채웁니다 |
 | `host` | 아래 "Windows 호스트". 수집을 한 번도 시도하지 않았으면 빈 객체입니다 |
 | `pressure` | `cpu`와 `io` 각각 `some_avg60`, `full_avg60`(숫자 또는 null), `status`(`normal`·`missing`·`error`) |
-| `gpu` | `status`(`ok`·`missing`·`error`), `attempted_at`, `observed_at`, `devices`(장치별 `name`, `memory_used_bytes`, `memory_total_bytes`, `utilization_percent`). 이력 파일에는 기록하지 않습니다 |
+| `gpu` | `status`(`ok`·`missing`·`error`), `attempted_at`, `observed_at`, `devices`(장치별 `name`, `memory_used_bytes`, `memory_total_bytes`, `utilization_percent`). 이력에는 수치 요약만 기록합니다 |
 
-Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일에는 기록하지 않습니다.
+Windows 호스트(`metrics.host`)의 필드. `schema`는 1입니다. 이력에는 성공한 메모리 관측의 수치와 출처, 관측 시각만 남깁니다.
 
 | 필드 | 내용 |
 |---|---|
 | `schema`, `status`, `error`, `attempted_at`, `observed_at`, `failures` | 형식 버전, `ok`·`unavailable`·`timeout`·`busy`·`error`, 표시 문구, 마지막 시도와 마지막 성공 시각, 연속 실패 횟수. 실패하면 아래 값은 마지막 관측값이며 `status`로 구분합니다 |
-| `memory` | `total_bytes`, `available_bytes`, `commit_used_bytes`, `commit_limit_bytes`, `pagefile_allocated_bytes`, `pagefile_used_bytes`, `pagefile_peak_bytes`. 얻지 못한 값은 null |
+| `memory` | `total_bytes`, `available_bytes`, `commit_used_bytes`, `commit_limit_bytes`, `commit_peak_bytes`(부팅 이후 최고치), `commit_source`(`performance_info`·`cim`·구형 에이전트의 `estimate`), `pagefile_allocated_bytes`, `pagefile_used_bytes`, `pagefile_peak_bytes`. 얻지 못한 값은 null |
 | `vmmem` | `working_set_bytes`, `private_bytes`. 프로세스가 없으면 null |
 | `volumes` | 고정 볼륨별 `id`, `total_bytes`, `free_bytes`, `filesystem`, `mounted`(WSL 마운트 여부). WSL에 마운트되지 않은 볼륨도 포함합니다 |
 | `distros`, `distro`, `vhd_path` | 배포판별 `name`, `state`, `version`, `default`, `vhd_dir`, 현재 배포판 이름, 존재를 확인한 현재 배포판의 VHDX 경로(없으면 빈 문자열) |
 | `wslconfig` | `present`(파일을 확인하지 못하면 null), `memory`, `swap`, `processors`, `auto_memory_reclaim`, `sparse_vhd`. 알려진 키만 읽습니다 |
-| `processes` | 작업 집합 상위 8개의 `name`, `working_set_bytes`. 화면 표시 전용입니다 |
+| `processes` | 상위 8개 프로세스의 `name`, `working_set_bytes`, `private_working_set_bytes`. 새 에이전트는 전용 작업 집합, 구형과 PowerShell은 전체 작업 집합 기준입니다. 전용 값이 없으면 null입니다. 실시간 화면에만 표시합니다 |
 | `windows` | `build`, `boot_at` |
 
 ### `incidents.json` — 경보 사건
@@ -104,7 +105,8 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 파일 | 내용 |
 |---|---|
-| `history.db` | SQLite DELETE 모드 시계열 저장소 (`resource_samples`·`session_samples`·`disk_samples`, SQL 버킷 집계 지원, Windows 호스트/GPU 수치 요약 포함, 프로세스 이름·VHD 경로 제외). 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`을 1회 자동 임포트하고 원본은 백업으로 보존합니다 |
+| `history.db` | SQLite DELETE 모드 시계열 저장소. Windows 프로세스 목록·명령행·VHD 경로는 보존하지 않습니다. 첫 실행 시 기존 `history-*.jsonl`·`disk-history-*.jsonl`을 1회 자동 임포트하고 원본은 백업으로 보존합니다 |
+| `recent.json` | 최근 600초 메모리 버퍼의 소유자 전용 사본(0600). 표본당 최대 32 KiB, 최대 121개. 원자적으로 교체하며 디스크 동기화를 강제하지 않습니다 |
 | `history-YYYY-MM-DD.jsonl` | 구형 이력 파일(읽기 호환·백업 보존) |
 | `disk-history-YYYY-MM-DD.jsonl` | 구형 디스크 이력 파일(읽기 호환·백업 보존) |
 | `rollup-YYYY-MM-DD.jsonl` | 지난 날짜의 이력 집계. 첫 줄은 `version`, `bucket_seconds`(300), `source`(원본 이력 파일의 크기와 수정 시각), 둘째 줄은 `buckets`(그래프용 5분 집계), `attribution`(프로젝트별 메모리), `sessions`(세션별 최고치). 원본에서 다시 만들 수 있는 파생 자료이며, `source`가 원본과 다르거나 행의 형식이 맞지 않으면 읽는 쪽이 무시하고 원본을 읽습니다 |
@@ -113,6 +115,25 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 | `config-request-result.json` | 웹 설정 요청의 처리 결과: `id`, `key`, `value`, `ok`, `message`, `requested_at`, `applied_at` |
 | `push-expired.json` | 푸시 서비스가 만료로 알린 구독 endpoint 목록 |
 | `daemon.lock` | 상태 디렉터리당 Guard 하나를 보장하는 잠금 |
+
+### SQLite 이력과 시점 조회
+
+자동 마이그레이션은 Guard의 쓰기 경로에서 수행합니다. 웹 조회는 소유자 권한으로 기존 DB를 읽기 전용으로 엽니다.
+
+- `resource_samples`는 WSL 수치, `host_memory`·`gpu_summary` 요약, 메모리 외 CPU·I/O PSI some, 표본 간격 `cadence`, 부팅 경계 `boot_ref`, Windows 수집 상태 `host_status`, 세션 수 `session_count`, 종류별 `events`와 상위 `mcp_groups` 요약(최대 64개)을 저장합니다. MCP 그룹의 필드명은 `mcp_groups_json`의 `columns`에 한 번만 기록하고 `rows`에 값을 담습니다. 표본이 재전송되어도 같은 시각의 최초 원본과 집계를 유지합니다. 디스크 용량은 `disk_samples`에 별도로 기록합니다.
+- `session_samples`의 새 키는 `id:`와 부팅 ID·UID·PID·시작 tick을 조합한 신원 해시입니다. 신원 확인 실패 시 표본마다 별도 키를 씁니다. 구형 분 단위 키는 읽을 수 있으나 세션별 직전 증감 계산에서 제외합니다. `rss_kib`, `swap_kib`, `mcp_count` 외에 `cpu_percent`, `process_count`, `mcp_rss_kib`를 기록합니다. 예전 표본에서 없는 값은 미관측입니다.
+- `session_hours`는 세션별 시간당 합·최고치·유효 표본 수·최초와 마지막 관측을 저장합니다. 온전한 시간만 합산하고 양 끝은 원본에서 읽습니다. `project_bucket_5m`은 프로젝트별 RSS, `session_rollup`은 세션별 최고치 조회용입니다.
+- `incident_samples`는 새 조건 또는 OOM 발생 전후 최대 120초의 요약을 담습니다. 최근 표본과 같은 크기 제한에 세션 최대 64개, MCP 최대 16개입니다. 보존 기간과 최신 1,536개 한도를 함께 적용합니다. 보존 기간을 줄이거나 상한에 도달하면 오래된 표본부터 지웁니다.
+- 컨트롤러 DB의 `service_memory`는 실행 단위를 판별할 수 있으면 `generation` 해시도 저장합니다. 세대가 바뀌면 추세 계산을 새로 시작합니다.
+
+`GET /api/history`에서 SQLite 집계의 `bucket_start`·`bucket_end`는 첫·마지막 관측 시각입니다. `timestamp`는 마지막 표본 시각이고, 지표별 `bounds`에 `min`, `min_at`, `max`, `max_at`이 있습니다. `gap_before`가 참이면 `gap_reason`은 수집 공백(`interval`) 또는 부팅 경계(`boot`)입니다. 구형 JSONL 집계인 `legacy_aggregate`는 실제 극값 시각을 제공하지 않습니다. `events`의 각 종류는 관측 시각 `at`을 유지하며 OOM 카운터 증가량을 알면 `increase`를 포함합니다. `range=10m`은 최근 버퍼를 사용합니다.
+
+`GET /api/history/detail`은 유한한 Unix 초 단위 시각으로 다음 두 요청만 받습니다. 중복 키나 추가 인자는 거부합니다.
+
+- `at` 하나를 주면 정기 이력·최근 버퍼·사건 표본 중 가장 가까운 실제 표본을 찾습니다. 허용 거리(표본 주기)를 벗어나면 `gap`, 원본이 없으면 `unavailable`입니다. `previous_at`·`next_at`으로 이웃 표본을 탐색합니다. `captures`는 인접한 사건 표본 시각입니다.
+- `start`와 `end`를 주면 양 끝을 포함한 최대 14일의 정기 표본에서 세션별 평균·최고 RSS와 관측 범위를 계산합니다. 평균은 유효 표본 수로 가중하고, 관측 범위는 최초와 마지막 관측의 차이입니다. 시점은 RSS, 구간은 최고 RSS 순으로 세션을 최대 100개까지 반환합니다. 일부만 제공할 때는 `truncated`로 알립니다.
+
+응답에는 종료 조치용 신원이나 토큰이 없습니다. 과거 PID만으로 현재 대상에 조치할 수 없습니다.
 
 ## root 공유 디렉터리
 
@@ -143,7 +164,7 @@ Windows 호스트(`metrics.host`)의 필드. `schema`는 1이고, 이력 파일�
 
 | 종류 | 연산 |
 |---|---|
-| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `simulate`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `push-devices`, `action-status`, `support-bundle` |
+| 조회 | `list`, `discover`, `monitor`, `summary`, `history`, `history-detail`, `attribution`, `session-history`, `alerts`, `incidents`, `target-detail`, `disks`, `docker-df`, `service-memory`, `settings`, `simulate`, `config-request`, `audit`, `logs`, `push-key`, `push-status`, `push-devices`, `action-status`, `support-bundle` |
 | 변경 | `register`, `service-update`, `action`, `restore`, `snooze`, `incident-decision`, `config-change`, `config-batch`, `push-subscribe`, `push-unsubscribe`, `push-delete`, `push-test`, `push-test-device`, `action-preview`, `action-execute`, `action-escalate`, `kill`, `kill-stale` |
 
 변경 연산은 감사 기록(`/var/lib/wrg-services/controller.db`, 구형 `/var/lib/wrg-services/audit.jsonl` 자동 임포트·백업 보존)에 식별자와 결과만 남깁니다. `push-key`는 조회지만 첫 호출 때 푸시 키를 만듭니다. 웹 계정의 요청 중 `kill`·`kill-stale`·`restore`와, Tailscale 서비스를 끄거나 다시 시작하는 `action`은 거부합니다.
