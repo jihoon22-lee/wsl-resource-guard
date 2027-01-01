@@ -35,6 +35,8 @@ export const dockerDfData = signal<DockerDfData | null>(null);
 export const incidentsData = signal<IncidentsStore | null>(null);
 export const historyRange = signal<string>('3h');
 export const historyData = signal<HistorySample[]>([]);
+export const timelineIssue = signal('');
+export const timelineLoading = signal(false);
 export const attributionData = signal<AttributionData | null>(null);
 export const sessionHistoryData = signal<SessionHistoryItem[]>([]);
 export const auditData = signal<AuditRecord[]>([]);
@@ -182,6 +184,11 @@ let timelineSeq = 0;
 
 export async function loadTimelineData(range?: string): Promise<void> {
   const r = range || historyRange.value;
+  if (r !== historyRange.value) {
+    historyData.value = [];
+    attributionData.value = null;
+  }
+  timelineLoading.value = true;
   historyRange.value = r;
   if (timelineAbort) {
     timelineAbort.abort();
@@ -196,8 +203,12 @@ export async function loadTimelineData(range?: string): Promise<void> {
     apiGet<AuditRecord[]>('/api/audit', ctrl.signal),
   ]);
   if (seq !== timelineSeq || ctrl.signal.aborted) return;
+  timelineLoading.value = false;
+  timelineIssue.value = hist.status === 'rejected' ? '이력 조회 실패 · 마지막으로 받은 자료만 표시합니다.'
+    : attr.status === 'rejected' ? '프로젝트 이력 조회에 실패했습니다.' : '';
   if (hist.status === 'fulfilled') historyData.value = hist.value;
   if (attr.status === 'fulfilled') attributionData.value = attr.value;
+  else attributionData.value = null;
   if (inc.status === 'fulfilled') incidentsData.value = inc.value;
   if (aud.status === 'fulfilled') auditData.value = aud.value;
 }

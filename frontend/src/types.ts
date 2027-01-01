@@ -54,6 +54,8 @@ export interface HostSnapshot {
     available_bytes?: number | null;
     commit_used_bytes?: number | null;
     commit_limit_bytes?: number | null;
+    commit_peak_bytes?: number | null;
+    commit_source?: 'performance_info' | 'estimate' | 'cim' | null;
     pagefile_allocated_bytes?: number | null;
     pagefile_used_bytes?: number | null;
     pagefile_peak_bytes?: number | null;
@@ -77,7 +79,7 @@ export interface HostSnapshot {
   processes?: Array<{
     name: string;
     working_set_bytes?: number | null;
-    private_bytes?: number | null;
+    private_working_set_bytes?: number | null;
   }>;
   distros?: Array<{
     name: string;
@@ -124,12 +126,7 @@ export interface MetricsData {
   disks?: DiskRow[];
   host?: HostSnapshot | null;
   gpu?: GpuSnapshot | null;
-  host_memory?: {
-    total_bytes?: number | null;
-    available_bytes?: number | null;
-    commit_used_bytes?: number | null;
-    commit_limit_bytes?: number | null;
-  };
+  host_memory?: HostSnapshot['memory'] & { observed_at?: number | null };
   gpu_summary?: {
     util_percent?: number | null;
     utilization_percent?: number | null;
@@ -147,7 +144,7 @@ export interface ProjectUsage {
   root_pid: number;
   rss_kib: number;
   swap_kib: number;
-  cpu_percent?: number;
+  cpu_percent?: number | null;
   process_count: number;
   mcp_count: number;
   mcp_rss_kib?: number;
@@ -161,6 +158,7 @@ export interface TargetIdentitySummary {
 }
 
 export interface SessionRow {
+  session_id?: string;
   root_pid: number;
   provider: string;
   root_name: string;
@@ -173,7 +171,7 @@ export interface SessionRow {
   mcp_rss_kib: number;
   mcp_count: number;
   cgroup?: string;
-  cpu_percent?: number;
+  cpu_percent?: number | null;
   persistent?: boolean;
   stale: boolean;
   killable: boolean;
@@ -210,6 +208,18 @@ export interface ServiceLeak {
   from_bytes: number;
   to_bytes: number;
   hours: number;
+}
+
+export type TrendKey = 'rss_kib' | 'cpu_percent' | 'children' | 'mcp' | 'mcp_processes' | 'fds';
+
+export interface ProcessTrend {
+  since: number;
+  samples: number;
+  findings: TrendKey[];
+  first: Record<TrendKey, number | null>;
+  last: Record<TrendKey, number | null>;
+  started: number;
+  exited: number;
 }
 
 export interface MemoryDiagnosis {
@@ -253,6 +263,11 @@ export interface SimulationResult {
 }
 
 export interface MonitorData {
+  process_trends?: {
+    observed_at: number;
+    sessions: Record<string, ProcessTrend>;
+    residual: Array<{ name: string; count: number; idle_seconds: number }>;
+  } | null;
   collected_at: number;
   daemon_updated_at?: number | null;
   stale_after_seconds?: number;
@@ -393,6 +408,13 @@ export interface DockerDfData {
 }
 
 export interface HistorySample {
+  bucket_start?: number;
+  bucket_end?: number;
+  samples?: number;
+  cadence?: number;
+  gap_before?: boolean;
+  bounds?: Record<string, { min: number; max: number; min_at: number; max_at: number }>;
+  events?: Array<{ kind: string; at: number; increase?: number }>;
   timestamp: number;
   severity: Severity;
   reasons?: string[];
@@ -400,6 +422,55 @@ export interface HistorySample {
   metrics: MetricsData;
   mcp_rss_kib?: number;
   mcp_count?: number;
+}
+
+export interface HistoricalUsage {
+  project: string;
+  provider: string;
+  root_pid: number;
+  rss_kib: number | null;
+  delta_rss_kib?: number | null;
+  swap_kib: number | null;
+  mcp_count?: number | null;
+  cpu_percent?: number | null;
+  process_count?: number | null;
+  mcp_rss_kib?: number | null;
+  identity_quality?: 'verified' | 'legacy' | 'unknown';
+}
+
+export interface MomentDetail {
+  mode: 'moment';
+  status: 'ok' | 'gap' | 'unavailable';
+  source?: 'history' | 'incident' | 'recent';
+  timestamp?: number;
+  previous_at?: number | null;
+  next_at?: number | null;
+  captures?: number[];
+  metrics?: MetricsData;
+  reasons?: string[];
+  sessions?: HistoricalUsage[];
+  projects?: Array<Pick<HistoricalUsage, 'project' | 'rss_kib' | 'delta_rss_kib'>>;
+  mcp_count?: number | null;
+  mcp_rss_kib?: number | null;
+  mcp_process_count?: number | null;
+  mcp_groups?: Array<HistoricalUsage & { root_name: string; session_root_pid: number }> | null;
+  truncated?: boolean;
+}
+
+export interface RangeDetail {
+  mode: 'range';
+  start: number;
+  end: number;
+  samples: number;
+  truncated?: boolean;
+  sessions: Array<Pick<HistoricalUsage, 'provider' | 'project' | 'root_pid' | 'identity_quality'> & {
+    samples: number;
+    first_seen: number;
+    last_seen: number;
+    duration_seconds: number;
+    mean_rss_kib: number | null;
+    peak_rss_kib: number | null;
+  }>;
 }
 
 export interface AttributionData {

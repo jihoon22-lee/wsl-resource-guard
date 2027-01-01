@@ -1,11 +1,13 @@
-import { useRef, useState } from 'preact/hooks';
+import { usePlotWidth } from './usePlotWidth';
+import { nearestPoint, plotPaths, type PlotPoint } from '../chartMath';
+import { useMemo, useRef, useState } from 'preact/hooks';
 import { fmtAxisTime, fmtTime } from '../format';
 
 export interface SeriesDef {
   id: string;
   label: string;
   colorClass: string;
-  points: Array<{ ts: number; value: number | null }>;
+  points: PlotPoint[];
   dashed?: boolean;
   area?: boolean;
 }
@@ -87,6 +89,10 @@ export function TimeSeriesChart({
   hoverTs,
   onHoverTs,
   onZoomRange,
+  onPin,
+  pinnedTs,
+  selectedRange,
+  markers = [],
   formatVal,
   minY = 0,
   height = 176,
@@ -100,6 +106,10 @@ export function TimeSeriesChart({
   stacked?: boolean;
   hoverTs: number | null;
   onHoverTs: (ts: number | null) => void;
+  onPin?: (ts: number) => void;
+  pinnedTs?: number | null;
+  selectedRange?: [number, number] | null;
+  markers?: Array<{ ts: number; title: string; tone: string }>;
   onZoomRange?: (start: number, end: number) => void;
   formatVal?: (v: number) => string;
   minY?: number;
@@ -111,9 +121,9 @@ export function TimeSeriesChart({
 
   const [tMin, tMax] = domain;
   const tSpan = Math.max(1, tMax - tMin);
-  const W = 1040;
+  const [cardRef, W] = usePlotWidth();
   const H = height;
-  const padL = 56;
+  const padL = 65;
   const padR = 16;
   const padT = 14;
   const padB = 26;
@@ -141,8 +151,9 @@ export function TimeSeriesChart({
     for (const s of series) {
       for (const p of s.points) {
         if (p.ts < tMin || p.ts > tMax) continue;
-        if (p.value != null && Number.isFinite(p.value) && p.value > dataMax) {
-          dataMax = p.value;
+        const upper = p.high ?? p.value;
+        if (upper != null && Number.isFinite(upper) && upper > dataMax) {
+          dataMax = upper;
         }
       }
     }
@@ -162,86 +173,12 @@ export function TimeSeriesChart({
   const xOf = (ts: number) => padL + ((ts - tMin) / tSpan) * plotW;
   const yOf = (v: number) => padT + plotH - ((v - yMin) / ySpan) * plotH;
 
-  // Build paths
-  const renderedSeries: Array<{ def: SeriesDef; linePath: string; areaPath?: string }> = [];
-  if (stacked && series.length > 0) {
-    // Collect sorted timestamps in domain
-    const tsSet = new Set<number>();
-    for (const s of series) {
-      for (const p of s.points) {
-        if (p.ts >= tMin && p.ts <= tMax) tsSet.add(p.ts);
-      }
-    }
-    const timestamps = Array.from(tsSet).sort((a, b) => a - b);
-    const baseline = new Map<number, number>(timestamps.map((t) => [t, 0]));
-    for (const s of series) {
-      const lookup = new Map<number, number | null>(s.points.map((p) => [p.ts, p.value]));
-      const topPts: Array<{ x: number; y: number }> = [];
-      const botPts: Array<{ x: number; y: number }> = [];
-      for (const ts of timestamps) {
-        const prev = baseline.get(ts) || 0;
-        const val = lookup.get(ts);
-        const inc = val != null && Number.isFinite(val) ? Math.max(0, val) : 0;
-        const next = prev + inc;
-        baseline.set(ts, next);
-        const x = xOf(ts);
-        topPts.push({ x, y: yOf(next) });
-        botPts.push({ x, y: yOf(prev) });
-      }
-      if (topPts.length >= 2) {
-        const linePath = topPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ');
-        const areaPath =
-          linePath +
-          ' ' +
-          botPts
-            .slice()
-            .reverse()
-            .map((pt) => `L${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
-            .join(' ') +
-          ' Z';
-        renderedSeries.push({ def: s, linePath, areaPath });
-      }
-    }
-  } else {
-    for (const s of series) {
-      const segments: Array<Array<{ x: number; y: number }>> = [];
-      let current: Array<{ x: number; y: number }> = [];
-      for (const p of s.points) {
-        if (p.ts < tMin || p.ts > tMax) continue;
-        if (p.value == null || !Number.isFinite(p.value)) {
-          if (current.length) {
-            segments.push(current);
-            current = [];
-          }
-          continue;
-        }
-        current.push({ x: xOf(p.ts), y: yOf(p.value) });
-      }
-      if (current.length) segments.push(current);
-      const linePath = segments
-        .map((seg) =>
-          seg.length === 1
-            ? `M${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)} l0.5 0`
-            : seg.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ')
-        )
-        .join(' ');
-      let areaPath: string | undefined;
-      if (s.area && segments.length) {
-        const bottomY = yOf(yMin).toFixed(1);
-        areaPath = segments
-          .filter((seg) => seg.length >= 2)
-          .map(
-            (seg) =>
-              seg.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ') +
-              ` L${seg[seg.length - 1].x.toFixed(1)} ${bottomY} L${seg[0].x.toFixed(1)} ${bottomY} Z`
-          )
-          .join(' ');
-      }
-      if (linePath) {
-        renderedSeries.push({ def: s, linePath, areaPath });
-      }
-    }
-  }
+  const renderedSeries = useMemo(() => {
+    const baseline = stacked ? new Map<number, number>() : null;
+    return series.map((def) => ({
+      def, ...plotPaths(def.points, domain, xOf, yOf, !!def.area, baseline, yMin),
+    })).filter((s) => s.linePath);
+  }, [series, stacked, tMin, tMax, plotW, plotH, yMin, yMax]);
 
   const pointerToTs = (clientX: number): number | null => {
     const svg = svgRef.current;
@@ -262,7 +199,8 @@ export function TimeSeriesChart({
   };
 
   const handleDown = (e: PointerEvent) => {
-    if (!onZoomRange) return;
+    if ((!onPin && !onZoomRange) || !e.isPrimary || e.button !== 0) return;
+    svgRef.current?.setPointerCapture(e.pointerId);
     const ts = pointerToTs(e.clientX);
     if (ts !== null) {
       setDragStartTs(ts);
@@ -270,35 +208,48 @@ export function TimeSeriesChart({
     }
   };
 
-  const handleUp = () => {
-    if (dragStartTs !== null && dragEndTs !== null && onZoomRange) {
-      const a = Math.min(dragStartTs, dragEndTs);
-      const b = Math.max(dragStartTs, dragEndTs);
-      if (b - a >= Math.max(30, tSpan * 0.03)) {
-        onZoomRange(a, b);
-      }
-    }
+  const endDrag = () => {
     setDragStartTs(null);
     setDragEndTs(null);
   };
 
-  // Find nearest values at hoverTs
-  const hoverItems: Array<{ label: string; colorClass: string; text: string }> = [];
-  if (hoverTs !== null && hoverTs >= tMin && hoverTs <= tMax) {
-    for (const s of series) {
-      let nearest: { ts: number; value: number | null } | null = null;
-      let bestDist = Infinity;
-      for (const p of s.points) {
-        if (p.ts < tMin || p.ts > tMax || p.value == null) continue;
-        const d = Math.abs(p.ts - hoverTs);
-        if (d < bestDist) {
-          bestDist = d;
-          nearest = p;
+  const handleUp = (e: PointerEvent) => {
+    if (dragStartTs == null || !e.isPrimary) return;
+    const ts = pointerToTs(e.clientX) ?? dragStartTs;
+    const a = Math.min(dragStartTs, ts);
+    const b = Math.max(dragStartTs, ts);
+    endDrag();
+    if (onZoomRange && b - a >= Math.max(5, (tSpan * 8) / plotW)) {
+      onZoomRange(a, b);
+    } else if (onPin && svgRef.current) {
+      const rect = svgRef.current.getBoundingClientRect();
+      const clickY = ((e.clientY - rect.top) / rect.height) * H;
+      let distance = Infinity;
+      let selected = ts;
+      for (const s of series) {
+        const point = nearestPoint(s.points, ts, tMin, tMax);
+        if (!point || point.value == null) continue;
+        const d = Math.abs(yOf(point.value) - clickY);
+        if (d < distance) {
+          distance = d;
+          selected = point.ts;
         }
       }
-      if (nearest && nearest.value != null) {
-        hoverItems.push({ label: s.label, colorClass: s.colorClass, text: fmt(nearest.value) });
-      }
+      onPin(selected);
+    }
+    if (onPin && window.matchMedia('(max-width: 980px)').matches) {
+      requestAnimationFrame(() => cardRef.current?.scrollIntoView({ block: 'start' }));
+    }
+  };
+
+  const cursor = hoverTs ?? pinnedTs ?? null;
+  const hoverItems: Array<{ label: string; colorClass: string; text: string }> = [];
+  if (cursor !== null && cursor >= tMin && cursor <= tMax) {
+    for (const s of series) {
+      const nearest = nearestPoint(s.points, cursor, tMin, tMax);
+      const stamp = nearest && Math.abs(nearest.ts - cursor) >= 1 ? ' · ' + fmtTime(nearest.ts) : '';
+      hoverItems.push({ label: s.label, colorClass: s.colorClass,
+        text: nearest?.value != null ? fmt(nearest.value) + stamp : '미관측' });
     }
   }
 
@@ -306,7 +257,7 @@ export function TimeSeriesChart({
     const val = yMin + frac * ySpan;
     return { val, y: yOf(val) };
   });
-  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
+  const xTicks = (W < 550 ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1]).map((frac) => {
     const ts = tMin + frac * tSpan;
     return { ts, x: xOf(ts), label: fmtAxisTime(ts, tSpan) };
   });
@@ -319,16 +270,16 @@ export function TimeSeriesChart({
           x: xOf(Math.min(dragStartTs, dragEndTs)),
           w: Math.abs(xOf(dragEndTs) - xOf(dragStartTs)),
         }
-      : null;
+      : selectedRange ? { x: xOf(selectedRange[0]), w: xOf(selectedRange[1]) - xOf(selectedRange[0]) } : null;
 
   return (
-    <div class="chart-card" id={id}>
+    <div class="chart-card" ref={cardRef} id={id}>
       <div class="chart-head">
         <div class="chart-title-row">
           <span class="chart-title">{title}</span>
-          {hoverTs !== null && hoverItems.length > 0 ? (
+          {cursor !== null && hoverItems.length > 0 ? (
             <span class="chart-readout">
-              <span class="mono muted">{fmtTime(hoverTs, tSpan >= 48 * 3600)}</span>
+              <span class="mono muted">{fmtTime(cursor, tSpan >= 48 * 3600)}</span>
               {hoverItems.map((it) => (
                 <span class="chart-readout-item" key={it.label}>
                   <span class={`legend-dot ${it.colorClass}`} />
@@ -365,10 +316,15 @@ export function TimeSeriesChart({
           role="img"
           aria-label={title}
           onPointerMove={handleMove}
-          onPointerLeave={() => {
-            onHoverTs(null);
-            setDragStartTs(null);
-            setDragEndTs(null);
+          onPointerLeave={() => onHoverTs(null)}
+          onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
+          tabIndex={onPin ? 0 : undefined}
+          onKeyDown={(e) => {
+            if (onPin && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              onPin(cursor ?? tMax);
+            }
           }}
           onPointerDown={handleDown}
           onPointerUp={handleUp}
@@ -417,6 +373,10 @@ export function TimeSeriesChart({
             );
           })}
 
+          {renderedSeries.map((rs) => rs.bandPath && (
+            <path key={rs.def.id} class={`chart-area chart-band ${rs.def.colorClass}`} d={rs.bandPath} />
+          ))}
+
           {/* Area fills first */}
           {renderedSeries.map(
             (rs) =>
@@ -433,6 +393,17 @@ export function TimeSeriesChart({
               d={rs.linePath}
             />
           ))}
+
+          {markers.filter((m) => m.ts >= tMin && m.ts <= tMax).map((m, i) => (
+            <g class={`chart-event tone-${m.tone}`} key={m.ts + '-' + i}>
+              <title>{m.title}</title>
+              <line x1={xOf(m.ts)} y1={padT} x2={xOf(m.ts)} y2={padT+plotH} />
+              <circle cx={xOf(m.ts)} cy={padT} r="3" />
+            </g>
+          ))}
+          {pinnedTs != null && pinnedTs >= tMin && pinnedTs <= tMax && (
+            <line class="chart-pin" x1={xOf(pinnedTs)} x2={xOf(pinnedTs)} y1={padT} y2={padT + plotH} />
+          )}
 
           {/* Drag-zoom highlight */}
           {zoomRect && zoomRect.w > 2 && (

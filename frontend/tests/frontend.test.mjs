@@ -121,7 +121,7 @@ test('contract: backend HISTORY_RANGES covers every frontend Timeline range butt
   const backendRanges = runPythonJson(
     'import json; from wsl_resource_guard.history import HISTORY_RANGES; print(json.dumps(sorted(HISTORY_RANGES.keys())))'
   );
-  for (const uiRange of ['1h', '3h', '12h', '24h', '7d', '14d']) {
+  for (const uiRange of ['10m', '1h', '3h', '12h', '24h', '7d', '14d']) {
     assert.ok(backendRanges.includes(uiRange), `Backend HISTORY_RANGES missing UI range: ${uiRange}`);
   }
 });
@@ -273,4 +273,40 @@ print(json.dumps(diagnose_memory_correlation(m, Settings())))
   assert.ok(typeof diag.title === 'string' && diag.title.length > 0);
   assert.ok(typeof diag.detail === 'string' && diag.detail.length > 0);
   assert.ok(typeof diag.hint === 'string' && diag.hint.length > 0);
+});
+
+const { nearestPoint, plotPaths } = await import('../src/chartMath.ts');
+const { tiles } = await import('../src/treemap.ts');
+
+test('hover respects observation gaps, nulls, and real bucket extrema', () => {
+  const points = [{ ts: 60, value: 2, cadence: 60 }, { ts: 120, value: null },
+    { ts: 180, value: 4, cadence: 60 }, { ts: 960, value: 1, cadence: 60, start: 900, end: 1120 }];
+  assert.equal(nearestPoint(points, 120, 0, 1200), null);
+  assert.equal(nearestPoint(points, 510, 0, 1200), null);
+  assert.equal(nearestPoint(points, 1120, 0, 1200).ts, 960);
+});
+
+test('areas and stacked values break at gaps and plot a range band', () => {
+  const points = [{ ts: 0, value: 1 }, { ts: 60, value: 2, low: 2, high: 4, start: 60, end: 90 },
+    { ts: 120, value: 3, gapBefore: true }, { ts: 180, value: 4 }];
+  for (const base of [null, new Map()]) {
+    const result = plotPaths(points, [0, 240], (x) => x, (y) => y, true, base, 0);
+    assert.equal(result.linePath.match(/M/g).length, 2);
+    assert.equal(result.areaPath.match(/Z/g).length, 2);
+    assert.ok(result.bandPath.includes('90.0'));
+  }
+});
+
+test('treemap partitions by RSS without overlap and ignores unknown values', () => {
+  const items = [50, 25, 15, 10, null, 0].map((rss, id) => ({ rss, id }));
+  const result = tiles(items, 560, 220);
+  assert.equal(result.length, 4);
+  for (const tile of result) {
+    assert.ok(Math.abs(tile.width * tile.height / (560 * 220) - tile.rss / 100) < 1e-6);
+    for (const other of result) {
+      if (other === tile) continue;
+      assert.ok(other.x >= tile.x + tile.width || tile.x >= other.x + other.width ||
+        other.y >= tile.y + tile.height || tile.y >= other.y + other.height);
+    }
+  }
 });

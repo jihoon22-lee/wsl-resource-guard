@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiGet, apiPost } from '../api';
 import { Sparkline, TimeSeriesChart, type SeriesDef } from '../components/Charts';
+import { WatchButton, useRowOrder } from '../components/WatchList';
 import { Badge, EmptyState, Modal, StatusNote } from '../components/Ui';
 import { fmtGiBFromBytes, serviceStateInfo } from '../format';
 import { loadServicesExtras, serviceMemoryData, servicesData, showNotice } from '../store';
@@ -191,6 +192,8 @@ export function ServicesView() {
     setLogSvc(svc);
   };
 
+  const appOrder = useRowOrder(!!confirmAct);
+  const foundationOrder = useRowOrder(!!confirmAct);
   if (!servicesData.value) {
     return <StatusNote text="서비스 목록을 불러오는 중입니다…" />;
   }
@@ -230,7 +233,9 @@ export function ServicesView() {
   const sparkFor = (sid: string) =>
     memPoints.slice(-36).map((pt) => (pt.services && typeof pt.services[sid] === 'number' ? pt.services[sid] : null));
 
-  const renderTable = (rows: ServiceRow[], isFoundation: boolean) => (
+  const renderTable = (rows: ServiceRow[], isFoundation: boolean) => {
+    const { sorted, events } = (isFoundation ? foundationOrder : appOrder).arrange(rows, (s) => s.id);
+    return (
     <div class="table-wrap">
       <table class="data-table">
         <thead>
@@ -242,8 +247,8 @@ export function ServicesView() {
             <th>제어</th>
           </tr>
         </thead>
-        <tbody>
-          {rows.map((svc) => {
+        <tbody {...events}>
+          {sorted.map((svc) => {
             const st = serviceStateInfo(svc.state);
             const isTailscale = svc.target === 'tailscaled.service';
             const busy = busyId === svc.id;
@@ -258,6 +263,7 @@ export function ServicesView() {
                     ) : (
                       <strong>{svc.name}</strong>
                     )}
+                    <WatchButton kind="service" id={svc.id} label={svc.name} />
                     <span class="mono muted small">{svc.target}</span>
                   </div>
                   {svc.error && <div class="text-crit small">{svc.error}</div>}
@@ -382,7 +388,8 @@ export function ServicesView() {
         </tbody>
       </table>
     </div>
-  );
+    );
+  };
 
   const filteredLogLines = logText
     .split('\n')
