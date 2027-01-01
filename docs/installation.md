@@ -4,7 +4,7 @@
 
 - Ubuntu on WSL2, systemd 및 cgroup v2 활성화, Python 3.11 이상
 - 사용자 guard: 사용자 systemd 세션과 `~/.local/bin` PATH
-- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능. 소스에서 설치 시 프론트엔드 빌드에 Node 20+·pnpm 필요(`install-services.sh`가 `wsl_resource_guard/web/dist/`가 없으면 자동 빌드)
+- 관리 웹: sudo, 시스템 Python 3.11–3.14, 로그인된 Tailscale, HTTPS Serve 사용 가능. 소스에서 설치 시 프론트엔드 빌드에 Node 20.19 이상·pnpm 필요. 검증 환경은 Node 24와 pnpm 9.15.9입니다. `install-services.sh`가 `wsl_resource_guard/web/dist/`가 없으면 자동 빌드합니다.
 - Windows 관측: 선택적 Windows 동반 Go 에이전트(`windows-agent/install-windows.ps1`) 또는 WSL Windows interop·PowerShell. Docker는 선택 사항
 - Web Push: **시스템 Python**의 cryptography (`sudo apt install python3-cryptography`). 웹 가상환경에만 설치해서는 충분하지 않음
 
