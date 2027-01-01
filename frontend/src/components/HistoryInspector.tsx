@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { apiGet } from '../api';
 import { fmtDuration, fmtGiBFromBytes, fmtGiBFromKiB, fmtPercent, fmtTime } from '../format';
 import type { HistoricalUsage, IncidentRow, MomentDetail, RangeDetail } from '../types';
@@ -20,6 +20,25 @@ function delta(value?: number | null) {
 
 function Stat({ title, value }: { title: string; value: string }) {
   return <div><span>{title}</span><strong class="mono">{value}</strong></div>;
+}
+
+function LeadingSession({ detail }: { detail: MomentDetail }) {
+  const first = detail.sessions?.[0];
+  if (!first || first.rss_kib == null) {
+    return <div class="leading-session">{first ? '세션 RSS 미관측' : '기록된 세션 없음'}</div>;
+  }
+  return (
+    <div class="leading-session" aria-label="최대 점유 세션">
+      <div>
+        <span>세션 RSS 1위 · PID {first.root_pid}</span>
+        <strong title={first.project}>{first.project}</strong>
+      </div>
+      <div class="mono">
+        <span>직전 대비 {delta(first.delta_rss_kib)}</span>
+        <strong>{fmtGiBFromKiB(first.rss_kib)}</strong>
+      </div>
+    </div>
+  );
 }
 
 function Moment({ detail, pin }: { detail: MomentDetail; pin: (at: number) => void }) {
@@ -142,9 +161,16 @@ function Range({ detail, pin }: { detail: RangeDetail; pin: (at: number) => void
               <td><div class="detail-usage"><strong>{s.project}</strong>
                 <span>{s.provider} · PID {s.root_pid}{s.identity_quality !== 'verified' ? ' · 신원 미확인' : ''}</span>
                 <span>{fmtDuration(s.duration_seconds)} · {s.samples}표본</span>
-                <button class="btn btn-ghost btn-sm" onClick={() => pin(s.last_seen)}>마지막 관측 {fmtTime(s.last_seen)}</button>
+                <button class="btn btn-ghost btn-sm last-observation" onClick={() => pin(s.last_seen)}
+                  title={stamp(s.last_seen)}>마지막 관측 {fmtTime(s.last_seen)} ↗</button>
               </div></td>
-              <td class="num">{fmtGiBFromKiB(s.mean_rss_kib)}</td><td class="num">{fmtGiBFromKiB(s.peak_rss_kib)}</td>
+              <td class="num">{fmtGiBFromKiB(s.mean_rss_kib)}</td>
+              <td class="num">{s.peak_at == null || s.peak_rss_kib == null ? fmtGiBFromKiB(s.peak_rss_kib) :
+                <button class="btn btn-ghost btn-sm metric-link range-peak"
+                  aria-label={`${s.project} 최고 RSS ${fmtGiBFromKiB(s.peak_rss_kib)} 시점 보기 · ${stamp(s.peak_at)}`}
+                  onClick={() => pin(s.peak_at!)}>
+                  {fmtGiBFromKiB(s.peak_rss_kib)} <small>시점 보기 ↗</small>
+                </button>}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -154,16 +180,21 @@ function Range({ detail, pin }: { detail: RangeDetail; pin: (at: number) => void
   );
 }
 
-export function HistoryInspector({ selection, pin, close, incidents, zoom }: {
+export function HistoryInspector({ selection, pin, close, dismiss, incidents, zoom }: {
   selection: Selection;
   pin: (at: number) => void;
   close: () => void;
+  dismiss?: () => void;
   incidents: IncidentRow[];
   zoom: (start: number, end: number) => void;
 }) {
   const query = 'at' in selection ? `at=${selection.at}` : `start=${selection.start}&end=${selection.end}`;
   const [result, setResult] = useState<{ query: string; data?: Detail; error?: string } | null>(null);
   const [retry, setRetry] = useState(0);
+  const content = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (content.current) content.current.scrollTop = 0;
+  }, [query]);
   const current = result?.query === query ? result : null;
   const data = current?.data;
   const point = data?.mode === 'moment' ? data : null;
@@ -185,7 +216,7 @@ export function HistoryInspector({ selection, pin, close, incidents, zoom }: {
   useEffect(() => {
     const step = (event: KeyboardEvent) => {
       if (event.ctrlKey || event.altKey || event.metaKey || (event.target as Element)?.closest?.('input, select, textarea, [role="dialog"]')) return;
-      if (event.key === 'Escape') close();
+      if (event.key === 'Escape') (dismiss ?? close)();
       if (!point || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
       const next = event.key === 'ArrowLeft' ? point.previous_at : point.next_at;
       if (next != null) {
@@ -195,19 +226,23 @@ export function HistoryInspector({ selection, pin, close, incidents, zoom }: {
     };
     window.addEventListener('keydown', step);
     return () => window.removeEventListener('keydown', step);
-  }, [point, close, pin]);
+  }, [point, close, dismiss, pin]);
 
   return (
     <aside id="history-inspector" class="card history-inspector" aria-label="이력 상세">
       <div class="card-head">
         <strong>{'at' in selection ? '시점 고정' : '선택 구간'}</strong>
-        <button class="btn btn-secondary btn-sm" onClick={close}>실시간 복귀</button>
+        <div class="btn-group">
+          {dismiss && <button class="btn btn-ghost btn-sm" onClick={dismiss} title="확대를 유지하고 상세만 닫기">닫기</button>}
+          <button class="btn btn-secondary btn-sm" onClick={close}>실시간 복귀</button>
+        </div>
       </div>
-      <div class="inspector-content">
+      <div class="inspector-content" ref={content}>
         <div class="readout-stamp" aria-live="polite">
           <strong class="mono">{stamp(start)}{start !== end && ' → ' + stamp(end)}</strong>
           {point?.source && <span class="small muted">{{ history: '정기 표본', recent: '최근 표본', incident: '사건 전후 표본' }[point.source]}</span>}
         </div>
+        {point?.status === 'ok' && <LeadingSession detail={point} />}
         {'at' in selection && point?.timestamp != null && Math.abs(selection.at - point.timestamp) >= 1 &&
           <span class="small muted">요청 {fmtTime(selection.at)}에서 가장 가까운 관측입니다.</span>}
         {'start' in selection && <button class="btn btn-secondary btn-sm" onClick={() => zoom(start, end)}>선택 구간 확대</button>}

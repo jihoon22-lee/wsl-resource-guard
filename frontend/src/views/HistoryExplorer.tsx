@@ -28,6 +28,7 @@ function buildSeries(samples: HistorySample[], step: number) {
       const value = bound ? bound[edge] : raw(s.metrics);
       return {
         ts: bound ? (edge === 'min' ? bound.min_at : bound.max_at) : s.timestamp,
+        aggregation: bound && (s.samples ?? 1) > 1 ? edge : undefined,
         value: value == null ? null : value / scale,
         low: bound ? bound.min / scale : undefined,
         high: bound ? bound.max / scale : undefined,
@@ -56,10 +57,10 @@ function buildSeries(samples: HistorySample[], step: number) {
   return { wsl, host, gpu, psi, swap, commit };
 }
 
-function levels(warning: number, critical: number, unit: string): ThresholdLine[] {
+function levels(warning: number, critical: number, unit: string, psi = false): ThresholdLine[] {
   const lines: ThresholdLine[] = [];
-  if (warning > 0) lines.push({ value: warning, label: `주의 ${warning}${unit}`, tone: 'warn' });
-  if (critical > 0) lines.push({ value: critical, label: `위험 ${critical}${unit}`, tone: 'crit' });
+  if (warning > 0) lines.push({ value: warning, label: `${psi ? 'some ' : ''}주의 ${warning}${unit}`, tone: 'warn' });
+  if (critical > 0) lines.push({ value: critical, label: `${psi ? 'full ' : ''}위험 ${critical}${unit}`, tone: 'crit' });
   return lines;
 }
 
@@ -103,10 +104,13 @@ export function HistoryExplorer() {
     return () => window.clearInterval(timer);
   }, [range, selection, zoom]);
 
-  const resume = (r = range) => {
+  const dismiss = () => {
     if (currentRoute.value.params.at) navigate('timeline', { tab: 'charts' });
     setHoverTs(null);
     setSelection(null);
+  };
+  const resume = (r = range) => {
+    dismiss();
     setZoom(null);
     void loadTimelineData(r);
   };
@@ -198,19 +202,20 @@ export function HistoryExplorer() {
           <TimeSeriesChart {...shared} id="chart-ram" title="가용 RAM" unit="GiB" series={lines.ram}
             thresholds={levels(thresholds.warning_available_gib, thresholds.critical_available_gib, ' GiB')} formatVal={gib} />
           <TimeSeriesChart {...shared} id="chart-psi" title="메모리 압력 · 60초 평균" unit="%" series={series.psi}
-            thresholds={levels(thresholds.warning_psi_some_avg60, thresholds.critical_psi_full_avg60, '%')} formatVal={fmtPercent} />
+            thresholds={levels(thresholds.warning_psi_some_avg60, thresholds.critical_psi_full_avg60, '%', true)} formatVal={fmtPercent} />
           <TimeSeriesChart {...shared} id="chart-swap" title="Swap 사용량" unit="GiB" formatVal={gib}
             series={lines.swap} />
           {showHost && commit && <TimeSeriesChart {...shared} id="chart-commit" title="Windows 커밋 사용률" unit="%" formatVal={fmtPercent}
             series={lines.commit} />}
           {showHost && gpu && <TimeSeriesChart {...shared} id="chart-gpu" title="GPU 사용률" unit="%" formatVal={fmtPercent}
             series={lines.gpu} />}
-          {!!projects.length && <TimeSeriesChart {...shared} id="chart-attribution" title="프로젝트별 RSS · 구간 평균" unit="GiB"
+          {!!projects.length && <TimeSeriesChart {...shared} id="chart-attribution" title={aggregated ? '프로젝트별 RSS · 구간 평균' : '프로젝트별 RSS'} unit="GiB"
             series={projects} stacked formatVal={gib} />}
+          {!!projects.length && aggregated && <span class="small muted">구간 평균에서는 짧은 급증이 작게 보일 수 있습니다. 시점을 고정해 당시 점유량을 확인하세요.</span>}
           {step >= 120 && !legacy && <HourMap countsAvailable={timelineIncidentsAvailable.value} samples={samples} incidents={incidents} pin={pinFromList} />}
         </div>
         {selection && <HistoryInspector selection={selection} pin={pin} close={() => resume()} incidents={incidents}
-          zoom={(a, b) => setZoom([a, b])} />}
+          dismiss={zoom ? dismiss : undefined} zoom={(a, b) => setZoom([a, b])} />}
       </div>
       {subset.length > 0 && (
         <section class="card">
@@ -219,7 +224,7 @@ export function HistoryExplorer() {
             <span class="small muted">{legacy ? '이전 형식의 대표값입니다.' : '각 값을 누르면 해당 표본으로 이동합니다.'}</span>
           </div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table sample-list">
               <thead><tr>
                 <th>{aggregated ? '관측 구간' : '시각'}</th><th>상태</th>
                 <th class="num">가용 RAM{aggregated && ' 최저'}</th>
@@ -236,14 +241,20 @@ export function HistoryExplorer() {
                       const value = s.metrics[key];
                       const ramMetric = key === 'mem_available_kib';
                       const ts = s.bounds?.[key]?.[ramMetric ? 'min_at' : 'max_at'] ?? s.timestamp;
-                      if (legacy) return <td key={key} class="num mono">{ramMetric ? fmtGiBFromKiB(value) : fmtPercent(value, 2)}</td>;
-                      return <td key={key} class="num mono">{value == null ? '—' :
-                        <button class="btn btn-ghost btn-sm metric-link" onClick={() => pinFromList(ts)}>
-                          {ramMetric ? fmtGiBFromKiB(value) : fmtPercent(value, 2)}
-                          {aggregated && <small>{fmtTime(ts)}</small>}
-                        </button>}</td>;
+                      const label = ramMetric ? '가용 RAM' : key === 'psi_some_avg60' ? 'PSI some' : 'PSI full';
+                      const caption = label + (aggregated ? ramMetric ? ' 최저' : ' 최고' : '');
+                      const formatted = ramMetric ? fmtGiBFromKiB(value) : fmtPercent(value, 2);
+                      return <td key={key} class="num mono">
+                        <span class="sample-label">{caption}</span>
+                        {legacy || value == null ? formatted :
+                          <button class="btn btn-ghost btn-sm metric-link" onClick={() => pinFromList(ts)}
+                            aria-label={`${caption} ${formatted} · ${fmtTime(ts)}`}>
+                            {formatted}
+                            {aggregated && <small>{fmtTime(ts)}</small>}
+                          </button>}
+                      </td>;
                     })}
-                    <td class="small">{s.reasons?.join(' · ') || '—'}</td>
+                    <td class="small sample-reason">{s.reasons?.join(' · ') || '—'}</td>
                   </tr>
                 ))}
               </tbody>
